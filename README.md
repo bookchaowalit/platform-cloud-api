@@ -95,6 +95,15 @@ of `platform-uptime-worker`: `ok:false` alerts at once, and no report for 3 days
 alerts too. Each run keeps the full result in
 `~/.local/state/cloud-cost-check/<date>.json`. Secret values stay in memory.
 
+The Railway result also lists the cost of each project this billing period
+(`projects`, largest first, with its projection; projects under $0.01 are
+summed in `other_projects_usd`). Railway's API reports usage, not money, so
+the check multiplies CPU, memory, egress and volume usage by the prices in
+`RAILWAY_PRICES` (docs.railway.com/pricing/plans). `computed_usd` is that
+sum; it matched the workspace total to 99.8% on 2026-12-08. If Railway changes
+its prices, update `RAILWAY_PRICES`. The breakdown never alerts, and a failed
+breakdown (`projects_error`) does not fail the check.
+
 ```bash
 # by hand, without the heartbeat
 SECRETS_PROVIDER=infisical INFISICAL_CLI_ENABLED=1 python3 adapters/cloud_cost_check.py --dry-run

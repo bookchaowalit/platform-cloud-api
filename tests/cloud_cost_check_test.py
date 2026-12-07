@@ -29,6 +29,10 @@ def r2_ok(**_: object) -> dict:
     return {"status": "healthy", "storage_cost_estimate": {"estimated_usd": 0.96}}
 
 
+def _usage(measurement: str, value: float, project: str) -> dict:
+    return {"measurement": measurement, "value": value, "tags": {"projectId": project}}
+
+
 def make_fetch(
     *,
     railway_usage: float = 15.0,
@@ -37,9 +41,39 @@ def make_fetch(
     vercel_plan: str = "hobby",
     vercel_charged: bool = False,
     neon_plan: str = "free",
+    railway_breakdown_error: bool = False,
 ):
     def fetch(url: str, *, token: str, body: dict | None = None):
         assert token.startswith("token-")
+        query = (body or {}).get("query", "")
+        if "railway" in url and "usage(" in query:
+            if railway_breakdown_error:
+                return {"errors": [{"message": "Not Authorized"}]}
+            return {
+                "data": {
+                    "usage": [
+                        # 10,000 vCPU-min + 20,000 GB-min memory = $4.63 + $4.62
+                        _usage("CPU_USAGE", 10000, "p1"),
+                        _usage("MEMORY_USAGE_GB", 20000, "p1"),
+                        # 2 GB egress = $0.10
+                        _usage("NETWORK_TX_GB", 2, "p2"),
+                        # tiny: summed into other_projects_usd
+                        _usage("NETWORK_TX_GB", 0.1, "p3"),
+                        _usage("BACKUP_USAGE_GB", 5, "p2"),
+                    ]
+                }
+            }
+        if "railway" in url and "projects(" in query:
+            return {
+                "data": {
+                    "projects": {
+                        "edges": [
+                            {"node": {"id": "p1", "name": "book-job-data"}},
+                            {"node": {"id": "p2", "name": "ci-runners"}},
+                        ]
+                    }
+                }
+            }
         if "railway" in url:
             return {
                 "data": {
@@ -86,6 +120,26 @@ class CloudCostCheckTest(unittest.TestCase):
             os.environ.pop("RAILWAY_BUDGET_USD", None)
             os.environ.pop("R2_BUDGET_USD", None)
             return ccc.run_checks(secrets, make_fetch(**kw), NOW, r2_ok)
+
+    def test_railway_cost_by_project(self):
+        railway = self.run_with()["providers"][0]
+        # NOW is half-way through the period, so projected = 2 x spent.
+        self.assertEqual(
+            railway["projects"],
+            [
+                {"project": "book-job-data", "spent_usd": 9.25, "projected_usd": 18.5},
+                {"project": "ci-runners", "spent_usd": 0.1, "projected_usd": 0.2},
+            ],
+        )
+        self.assertEqual(railway["other_projects_usd"], 0.01)
+        self.assertEqual(railway["computed_usd"], 9.36)
+
+    def test_railway_breakdown_error_does_not_fail_the_check(self):
+        result = self.run_with(railway_breakdown_error=True)
+        railway = result["providers"][0]
+        self.assertTrue(result["ok"])
+        self.assertIn("Not Authorized", railway["projects_error"])
+        self.assertEqual(railway["spent_usd"], 15.0)
 
     def test_all_within_budget(self):
         result = self.run_with()
