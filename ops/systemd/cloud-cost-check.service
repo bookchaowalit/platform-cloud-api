@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily cloud cost check (Railway, Cloudflare, Vercel, Neon) with budget alerts
+
+[Service]
+Type=oneshot
+# The workstation's Infisical login resolves from the hub folder, like secrets-export.
+WorkingDirectory=%h/code/bookchaowalit-empire
+Environment=SECRETS_PROVIDER=infisical INFISICAL_CLI_ENABLED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/bin/bash -c '[ -r "$HOME/.config/solo-empire/environment.sh" ] && . "$HOME/.config/solo-empire/environment.sh"; exec python3 "$HOME/code/bookchaowalit-empire/repositories/github/bookchaowalit/public/book-products/platform-cloud-api/adapters/cloud_cost_check.py"'
+TimeoutStartSec=10min

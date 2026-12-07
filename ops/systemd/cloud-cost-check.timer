@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the cloud cost check every morning
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 Asia/Bangkok
+# WSL sleeps with Windows: run at wake-up when a day was missed.
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target
