@@ -45,7 +45,8 @@ def make_fetch(
 ):
     def fetch(url: str, *, token: str, body: dict | None = None):
         assert token.startswith("token-")
-        if "railway" in url and "usage(" in body["query"]:
+        query = (body or {}).get("query", "")
+        if "railway" in url and "usage(" in query:
             if railway_breakdown_error:
                 return {"errors": [{"message": "Not Authorized"}]}
             return {
@@ -62,7 +63,7 @@ def make_fetch(
                     ]
                 }
             }
-        if "railway" in url and "projects(" in body["query"]:
+        if "railway" in url and "projects(" in query:
             return {
                 "data": {
                     "projects": {
