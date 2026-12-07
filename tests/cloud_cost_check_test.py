@@ -29,6 +29,10 @@ def r2_ok(**_: object) -> dict:
     return {"status": "healthy", "storage_cost_estimate": {"estimated_usd": 0.96}}
 
 
+def _usage(measurement: str, value: float, project: str) -> dict:
+    return {"measurement": measurement, "value": value, "tags": {"projectId": project}}
+
+
 def make_fetch(
     *,
     railway_usage: float = 15.0,
@@ -48,13 +52,13 @@ def make_fetch(
                 "data": {
                     "usage": [
                         # 10,000 vCPU-min + 20,000 GB-min memory = $4.63 + $4.62
-                        {"measurement": "CPU_USAGE", "value": 10000, "tags": {"projectId": "p1"}},
-                        {"measurement": "MEMORY_USAGE_GB", "value": 20000, "tags": {"projectId": "p1"}},
+                        _usage("CPU_USAGE", 10000, "p1"),
+                        _usage("MEMORY_USAGE_GB", 20000, "p1"),
                         # 2 GB egress = $0.10
-                        {"measurement": "NETWORK_TX_GB", "value": 2, "tags": {"projectId": "p2"}},
+                        _usage("NETWORK_TX_GB", 2, "p2"),
                         # tiny: summed into other_projects_usd
-                        {"measurement": "NETWORK_TX_GB", "value": 0.1, "tags": {"projectId": "p3"}},
-                        {"measurement": "BACKUP_USAGE_GB", "value": 5, "tags": {"projectId": "p2"}},
+                        _usage("NETWORK_TX_GB", 0.1, "p3"),
+                        _usage("BACKUP_USAGE_GB", 5, "p2"),
                     ]
                 }
             }
