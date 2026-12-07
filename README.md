@@ -74,3 +74,35 @@ uvx ruff@0.17.1 check . && uvx ruff@0.17.1 format --check . && uv run mypy . && 
 
 Sentry error reporting is opt-in: it stays off unless `SENTRY_DSN` is set (then `sentry-sdk` from
 the lock must be installed).
+
+## Daily cloud cost check
+
+`adapters/cloud_cost_check.py` runs every morning on the WSL workstation
+(systemd user timer, 08:30 Asia/Bangkok, `Persistent=true` so a day missed
+while Windows sleeps runs at wake-up). It reads, with the workstation's
+Infisical login (`SECRETS_PROVIDER=infisical`):
+
+| Provider | Checked | Alerts when |
+|---|---|---|
+| Railway | month-to-date usage of the workspace, projected to the end of the billing period | projected above `RAILWAY_BUDGET_USD` (35), spent at 80% of the workspace usage limit, or over the limit |
+| Cloudflare | account subscriptions, R2 storage estimate (`cloudflare_r2_usage`) | any subscription with a price above 0, R2 above `R2_BUDGET_USD` (3) |
+| Vercel | team plan, billing charges of the last 30 days | not Hobby, or any charge |
+| Neon | plan of every organization | any plan other than free |
+
+Render is not read (no API key stored; its paid services are suspended).
+It posts `{"ok", "failed", "projected_month_usd"}` to heartbeat `cloud-costs`
+of `platform-uptime-worker`: `ok:false` alerts at once, and no report for 3 days
+alerts too. Each run keeps the full result in
+`~/.local/state/cloud-cost-check/<date>.json`. Secret values stay in memory.
+
+```bash
+# by hand, without the heartbeat
+SECRETS_PROVIDER=infisical INFISICAL_CLI_ENABLED=1 python3 adapters/cloud_cost_check.py --dry-run
+# install the timer (WSL, as the owner)
+install -m 644 ops/systemd/cloud-cost-check.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now cloud-cost-check.timer
+```
+
+When it alerts: open the provider dashboard named in `failed`. For Railway,
+`projected` means the current pace would pass the budget by the end of the
+period; look at the project usage page for the service that grew.

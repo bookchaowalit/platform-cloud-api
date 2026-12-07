@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Tests for the daily cloud cost check (no network, no secrets)."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = ROOT / "adapters" / "cloud_cost_check.py"
+SPEC = importlib.util.spec_from_file_location("cloud_cost_check", MODULE_PATH)
+if SPEC is None or SPEC.loader is None:
+    raise RuntimeError(f"Unable to load {MODULE_PATH}")
+ccc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(ccc)
+
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+
+
+def secrets(name: str) -> str:
+    return {"CLOUDFLARE_ACCOUNT_ID": "acc123"}.get(name, f"token-{name}")
+
+
+def r2_ok(**_: object) -> dict:
+    return {"status": "healthy", "storage_cost_estimate": {"estimated_usd": 0.96}}
+
+
+def make_fetch(
+    *,
+    railway_usage: float = 15.0,
+    over_limit: bool = False,
+    cf_price: float = 0,
+    vercel_plan: str = "hobby",
+    vercel_charged: bool = False,
+    neon_plan: str = "free",
+):
+    def fetch(url: str, *, token: str, body: dict | None = None):
+        assert token.startswith("token-")
+        if "railway" in url:
+            return {
+                "data": {
+                    "workspace": {
+                        "plan": "PRO",
+                        "customer": {
+                            "currentUsage": railway_usage,
+                            "billingPeriod": {
+                                "start": "2026-11-16T00:00:00.000Z",
+                                "end": "2026-12-16T00:00:00.000Z",
+                            },
+                            "usageLimit": {"hardLimit": 50, "isOverLimit": over_limit},
+                        },
+                    }
+                }
+            }
+        if "cloudflare" in url:
+            assert "/accounts/acc123/" in url
+            return {
+                "result": [
+                    {
+                        "rate_plan": {"public_name": "R2 Paid"},
+                        "price": cf_price,
+                        "currency": "USD",
+                    }
+                ]
+            }
+        if "billing/charges" in url:
+            if vercel_charged:
+                return {}
+            raise ccc.HttpError(404, "costs_not_found")
+        if "vercel" in url:
+            return {"billing": {"plan": vercel_plan}}
+        if "neon" in url:
+            return {"organizations": [{"name": "Chaowalit", "plan": neon_plan}]}
+        raise AssertionError(url)
+
+    return fetch
+
+
+class CloudCostCheckTest(unittest.TestCase):
+    def run_with(self, **kw):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RAILWAY_BUDGET_USD", None)
+            os.environ.pop("R2_BUDGET_USD", None)
+            return ccc.run_checks(secrets, make_fetch(**kw), NOW, r2_ok)
+
+    def test_all_within_budget(self):
+        result = self.run_with()
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["failed"], [])
+        railway = result["providers"][0]
+        # 15 USD after half the period projects to 30 USD.
+        self.assertAlmostEqual(railway["projected_usd"], 30.0, places=1)
+        self.assertAlmostEqual(result["projected_month_usd"], 30.96, places=1)
+
+    def test_railway_projection_over_budget(self):
+        result = self.run_with(railway_usage=20.0)
+        self.assertFalse(result["ok"])
+        self.assertTrue(
+            any(f.startswith("railway:projected") for f in result["failed"])
+        )
+
+    def test_railway_near_limit_and_over_limit(self):
+        result = self.run_with(railway_usage=45.0, over_limit=True)
+        joined = " ".join(result["failed"])
+        self.assertIn("80% of usage limit", joined)
+        self.assertIn("over the usage limit", joined)
+
+    def test_paid_cloudflare_subscription_alerts(self):
+        result = self.run_with(cf_price=5)
+        self.assertIn("cloudflare:paid subscription: R2 Paid 5 USD", result["failed"])
+
+    def test_vercel_and_neon_leaving_free_alert(self):
+        result = self.run_with(
+            vercel_plan="pro", vercel_charged=True, neon_plan="launch"
+        )
+        joined = " ".join(result["failed"])
+        self.assertIn("vercel:plan is pro", joined)
+        self.assertIn("vercel:billing charges", joined)
+        self.assertIn("neon:Chaowalit is on plan launch", joined)
+
+    def test_failed_lookup_does_not_hide_others(self):
+        def broken(name: str) -> str | None:
+            return None if name == "NEON_API_KEY" else secrets(name)
+
+        result = ccc.run_checks(broken, make_fetch(), NOW, r2_ok)
+        self.assertEqual(result["failed"], ["lookup:neon"])
+        self.assertEqual(len(result["providers"]), 4)
+        self.assertNotIn("token-", str(result))
+
+    def test_http_refuses_plain_http(self):
+        with self.assertRaises(ValueError):
+            ccc._http("http://example.com", token="x")
+
+
+if __name__ == "__main__":
+    unittest.main()
