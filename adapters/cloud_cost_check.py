@@ -11,6 +11,8 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
 
 * Railway: month-to-date usage of the workspace, projected to the end of the
   billing period, against ``RAILWAY_BUDGET_USD`` and the workspace usage limit.
+  Also the cost of each project (usage per project times Railway's resource
+  prices; informational, it never alerts).
 * Cloudflare: paid subscriptions (any price above 0 alerts) and the R2 storage
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
 * Vercel: the team must stay on Hobby with no billing charges.
@@ -47,6 +49,16 @@ SCHEMA = "solo-empire.cloud-cost-check.v1"
 USER_AGENT = "solo-empire-cloud-cost-check/1"
 RAILWAY_API = "https://backboard.railway.com/graphql/v2"
 RAILWAY_WORKSPACE_ID = "b98db09f-4d8f-4cb5-a4cc-2340f8381662"
+# USD per unit of each usage measurement, from docs.railway.com/pricing/plans
+# ("Resource usage pricing", read 2026-12-08). The API reports usage, not money.
+# Builds are free. Checked against the workspace total: 99.8 % on 2026-12-08.
+RAILWAY_PRICES = {
+    "CPU_USAGE": 0.000463,  # vCPU-minute ($20 / vCPU / month)
+    "MEMORY_USAGE_GB": 0.000231,  # GB-minute ($10 / GB / month)
+    "NETWORK_TX_GB": 0.05,  # GB of egress
+    "DISK_USAGE_GB": 0.000003472222222,  # volume GB-minute ($0.15 / GB / month)
+}
+RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
 HEARTBEAT_URL = "https://monitor.bookchaowalit.com/heartbeat/cloud-costs"
 HEARTBEAT_SECRET_PATH = "/monitoring"
@@ -111,6 +123,67 @@ def _budget(name: str, default: float) -> float:
         return default
 
 
+def railway_projects(
+    token: str, fetch: Fetcher, start: str, end: str, share: float
+) -> dict[str, Any]:
+    """Cost of each Railway project this billing period (usage times RAILWAY_PRICES).
+
+    ``share`` is the elapsed part of the period, used to project each project to its end.
+    """
+    usage = fetch(
+        RAILWAY_API,
+        token=token,
+        body={
+            "query": """query($w:String!,$s:DateTime!,$e:DateTime!,$m:[MetricMeasurement!]!){
+              usage(workspaceId:$w,startDate:$s,endDate:$e,measurements:$m,groupBy:[PROJECT_ID]){
+              measurement value tags { projectId } } }""",
+            "variables": {
+                "w": RAILWAY_WORKSPACE_ID,
+                "s": start,
+                "e": end,
+                "m": list(RAILWAY_PRICES),
+            },
+        },
+    )
+    if usage.get("errors"):
+        raise RuntimeError(f"Railway usage: {usage['errors'][0].get('message', '?')}")
+    cost: dict[str, float] = {}
+    for row in usage["data"]["usage"]:
+        pid = (row.get("tags") or {}).get("projectId") or "?"
+        price = RAILWAY_PRICES.get(row.get("measurement"), 0.0)
+        cost[pid] = cost.get(pid, 0.0) + float(row.get("value") or 0) * price
+    names_data = fetch(
+        RAILWAY_API,
+        token=token,
+        body={
+            "query": """query($w:String!){ projects(workspaceId:$w,includeDeleted:true){
+              edges { node { id name } } } }""",
+            "variables": {"w": RAILWAY_WORKSPACE_ID},
+        },
+    )
+    names = {
+        e["node"]["id"]: e["node"]["name"]
+        for e in ((names_data.get("data") or {}).get("projects") or {}).get("edges", [])
+    }
+    listed, other = [], 0.0
+    for pid, usd in sorted(cost.items(), key=lambda kv: -kv[1]):
+        if usd < RAILWAY_PROJECT_MIN_USD:
+            other += usd
+            continue
+        listed.append(
+            {
+                "project": names.get(pid, pid),
+                "spent_usd": round(usd, 2),
+                "projected_usd": round(usd / share, 2),
+            }
+        )
+    return {
+        "projects": listed,
+        "other_projects_usd": round(other, 2),
+        "computed_usd": round(sum(cost.values()), 2),
+    }
+
+
 def check_railway(
     getter: SecretGetter, fetch: Fetcher, now: datetime
 ) -> dict[str, Any]:
@@ -131,6 +204,16 @@ def check_railway(
     spent = float(customer["currentUsage"])
     elapsed = max((now - start) / (end - start), 1 / 30)
     projected = spent / min(elapsed, 1.0)
+    try:
+        by_project = railway_projects(
+            token,
+            fetch,
+            customer["billingPeriod"]["start"],
+            customer["billingPeriod"]["end"],
+            min(elapsed, 1.0),
+        )
+    except Exception as exc:  # the breakdown is informational; the totals still count
+        by_project = {"projects_error": str(exc)[:200]}
     limit = (customer.get("usageLimit") or {}).get("hardLimit")
     budget = _budget("RAILWAY_BUDGET_USD", 35.0)
     problems = []
@@ -148,6 +231,7 @@ def check_railway(
         "budget_usd": budget,
         "usage_limit_usd": limit,
         "period_end": end.date().isoformat(),
+        **by_project,
         "problems": problems,
     }
 
@@ -292,8 +376,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     result = run_checks()
     for p in result["providers"]:
-        summary = {k: v for k, v in p.items() if k not in ("provider", "problems")}
+        summary = {
+            k: v for k, v in p.items() if k not in ("provider", "problems", "projects")
+        }
         print(f"{p['provider']:10} {json.dumps(summary, ensure_ascii=False)}")
+        for proj in (p.get("projects") or [])[:10]:
+            print(
+                f"{'':10} {proj['project']:32} ${proj['spent_usd']:.2f}"
+                f" (projected ${proj['projected_usd']:.2f})"
+            )
         for problem in p["problems"]:
             print(f"{'':10} PROBLEM {problem}")
     print(
