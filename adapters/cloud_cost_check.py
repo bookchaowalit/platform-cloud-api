@@ -257,16 +257,29 @@ def check_railway_volumes(getter: SecretGetter, fetch: Fetcher) -> dict[str, Any
         project = p_edge["node"]["name"]
         for v_edge in (p_edge["node"].get("volumes") or {}).get("edges", []):
             name = v_edge["node"]["name"]
-            for i_edge in (v_edge["node"].get("volumeInstances") or {}).get("edges", []):
+            for i_edge in (v_edge["node"].get("volumeInstances") or {}).get(
+                "edges", []
+            ):
                 used = float(i_edge["node"].get("currentSizeMB") or 0)
                 size = float(i_edge["node"].get("sizeMB") or 0)
                 pct = round(100 * used / size, 1) if size else 0.0
                 volumes.append(
-                    {"project": project, "volume": name, "used_mb": round(used), "size_mb": round(size), "pct": pct}
+                    {
+                        "project": project,
+                        "volume": name,
+                        "used_mb": round(used),
+                        "size_mb": round(size),
+                        "pct": pct,
+                    }
                 )
                 if pct >= limit:
                     problems.append(f"{project}/{name} {pct:.0f}% full")
-    return {"provider": "railway-volumes", "max_pct": limit, "volumes": volumes, "problems": problems}
+    return {
+        "provider": "railway-volumes",
+        "max_pct": limit,
+        "volumes": volumes,
+        "problems": problems,
+    }
 
 
 def check_cloudflare(
