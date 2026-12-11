@@ -42,6 +42,7 @@ def make_fetch(
     vercel_charged: bool = False,
     neon_plan: str = "free",
     railway_breakdown_error: bool = False,
+    volume_used_mb: float = 3361,
 ):
     def fetch(url: str, *, token: str, body: dict | None = None):
         assert token.startswith("token-")
@@ -63,6 +64,11 @@ def make_fetch(
                     ]
                 }
             }
+        if "railway" in url and "volumes" in query:
+            inst = {"node": {"currentSizeMB": volume_used_mb, "sizeMB": 5000}}
+            vol = {"node": {"name": "awesome-data", "volumeInstances": {"edges": [inst]}}}
+            proj = {"node": {"name": "devtools-awesome-atlas", "volumes": {"edges": [vol]}}}
+            return {"data": {"projects": {"edges": [proj]}}}
         if "railway" in url and "projects(" in query:
             return {
                 "data": {
@@ -182,8 +188,16 @@ class CloudCostCheckTest(unittest.TestCase):
 
         result = ccc.run_checks(broken, make_fetch(), NOW, r2_ok)
         self.assertEqual(result["failed"], ["lookup:neon"])
-        self.assertEqual(len(result["providers"]), 4)
+        self.assertEqual(len(result["providers"]), 5)
         self.assertNotIn("token-", str(result))
+
+    def test_railway_volume_fill(self):
+        result = self.run_with()
+        vols = next(p for p in result["providers"] if p["provider"] == "railway-volumes")
+        self.assertEqual(vols["volumes"][0]["pct"], 67.2)
+        self.assertFalse(any(f.startswith("railway-volumes:") for f in result["failed"]))
+        result = self.run_with(volume_used_mb=4200)
+        self.assertIn("railway-volumes:devtools-awesome-atlas/awesome-data 84% full", result["failed"])
 
     def test_http_refuses_plain_http(self):
         with self.assertRaises(ValueError):

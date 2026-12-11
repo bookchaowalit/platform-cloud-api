@@ -17,6 +17,8 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
 * Vercel: the team must stay on Hobby with no billing charges.
 * Neon: every organization must stay on the free plan.
+* Railway volumes: any volume over ``RAILWAY_VOLUME_MAX_PCT`` (default 80) percent full
+  alerts, so a filling volume (awesome-atlas grows ~60 MB a day) is seen weeks ahead.
 
 Render is not read: no Render API key is stored; its paid services are
 suspended. Secret values stay in memory and are never printed.
@@ -236,6 +238,37 @@ def check_railway(
     }
 
 
+def check_railway_volumes(getter: SecretGetter, fetch: Fetcher) -> dict[str, Any]:
+    """Fill level of every Railway volume; over RAILWAY_VOLUME_MAX_PCT % is a problem."""
+    token = _require(getter, "RAILWAY_API_TOKEN")
+    query = """query($w:String!){ projects(workspaceId:$w){ edges { node { name
+      volumes { edges { node { name volumeInstances { edges { node {
+      currentSizeMB sizeMB } } } } } } } } } }"""
+    data = fetch(
+        RAILWAY_API,
+        token=token,
+        body={"query": query, "variables": {"w": RAILWAY_WORKSPACE_ID}},
+    )
+    if data.get("errors"):
+        raise RuntimeError(f"Railway volumes: {data['errors'][0].get('message', '?')}")
+    limit = _budget("RAILWAY_VOLUME_MAX_PCT", 80.0)
+    volumes, problems = [], []
+    for p_edge in data["data"]["projects"]["edges"]:
+        project = p_edge["node"]["name"]
+        for v_edge in (p_edge["node"].get("volumes") or {}).get("edges", []):
+            name = v_edge["node"]["name"]
+            for i_edge in (v_edge["node"].get("volumeInstances") or {}).get("edges", []):
+                used = float(i_edge["node"].get("currentSizeMB") or 0)
+                size = float(i_edge["node"].get("sizeMB") or 0)
+                pct = round(100 * used / size, 1) if size else 0.0
+                volumes.append(
+                    {"project": project, "volume": name, "used_mb": round(used), "size_mb": round(size), "pct": pct}
+                )
+                if pct >= limit:
+                    problems.append(f"{project}/{name} {pct:.0f}% full")
+    return {"provider": "railway-volumes", "max_pct": limit, "volumes": volumes, "problems": problems}
+
+
 def check_cloudflare(
     getter: SecretGetter,
     fetch: Fetcher,
@@ -321,6 +354,7 @@ def run_checks(
         ("cloudflare", lambda: check_cloudflare(getter, fetch, r2)),
         ("vercel", lambda: check_vercel(getter, fetch, now)),
         ("neon", lambda: check_neon(getter, fetch)),
+        ("railway-volumes", lambda: check_railway_volumes(getter, fetch)),
     ]
     providers, failed = [], []
     for name, check in checks:
