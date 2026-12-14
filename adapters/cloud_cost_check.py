@@ -322,16 +322,20 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     plan = (team.get("billing") or {}).get("plan")
     since = (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
-    charged = False
     try:
-        fetch(
-            f"https://api.vercel.com/v1/billing/charges?teamId={VERCEL_TEAM_ID}&from={since}&to={until}",
-            token=token,
+        # JSONL: an empty body means no charge lines in the window.
+        charged = bool(
+            fetch(
+                f"https://api.vercel.com/v1/billing/charges?teamId={VERCEL_TEAM_ID}&from={since}&to={until}",
+                token=token,
+            )
         )
-        charged = True
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise
+        charged = False
+    except ValueError:  # several JSONL lines do not parse as one document
+        charged = True
     problems = []
     if plan != "hobby":
         problems.append(f"plan is {plan}, not hobby")

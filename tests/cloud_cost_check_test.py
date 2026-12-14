@@ -39,7 +39,7 @@ def make_fetch(
     over_limit: bool = False,
     cf_price: float = 0,
     vercel_plan: str = "hobby",
-    vercel_charged: bool = False,
+    vercel_charged: bool | str = False,
     neon_plan: str = "free",
     railway_breakdown_error: bool = False,
     volume_used_mb: float = 3361,
@@ -112,8 +112,10 @@ def make_fetch(
                 ]
             }
         if "billing/charges" in url:
-            if vercel_charged:
+            if vercel_charged == "empty":
                 return {}
+            if vercel_charged:
+                return {"BilledCost": 20.0, "ServiceName": "Pro"}
             raise ccc.HttpError(404, "costs_not_found")
         if "vercel" in url:
             return {"billing": {"plan": vercel_plan}}
@@ -185,6 +187,12 @@ class CloudCostCheckTest(unittest.TestCase):
         self.assertIn("vercel:plan is pro", joined)
         self.assertIn("vercel:billing charges", joined)
         self.assertIn("neon:Chaowalit is on plan launch", joined)
+
+    def test_vercel_empty_charges_body_is_not_a_charge(self):
+        result = self.run_with(vercel_charged="empty")
+        self.assertNotIn("vercel:billing charges in the last 30 days", result["failed"])
+        vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
+        self.assertFalse(vercel["charged"])
 
     def test_failed_lookup_does_not_hide_others(self):
         def broken(name: str) -> str | None:
