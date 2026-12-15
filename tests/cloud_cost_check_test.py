@@ -44,7 +44,7 @@ def make_fetch(
     railway_breakdown_error: bool = False,
     volume_used_mb: float = 3361,
 ):
-    def fetch(url: str, *, token: str, body: dict | None = None):
+    def fetch(url: str, *, token: str, body: dict | None = None, jsonl: bool = False):
         assert token.startswith("token-")
         query = (body or {}).get("query", "")
         if "railway" in url and "usage(" in query:
@@ -112,10 +112,14 @@ def make_fetch(
                 ]
             }
         if "billing/charges" in url:
+            assert jsonl
             if vercel_charged == "empty":
-                return {}
+                return []
             if vercel_charged:
-                return {"BilledCost": 20.0, "ServiceName": "Pro"}
+                return [
+                    {"BilledCost": 20.0, "ServiceName": "Pro"},
+                    {"BilledCost": 1.0, "ServiceName": "Bandwidth"},
+                ]
             raise ccc.HttpError(404, "costs_not_found")
         if "vercel" in url:
             return {"billing": {"plan": vercel_plan}}
@@ -217,6 +221,23 @@ class CloudCostCheckTest(unittest.TestCase):
             "railway-volumes:devtools-awesome-atlas/awesome-data 84% full",
             result["failed"],
         )
+
+    def test_http_jsonl_parses_records_and_rejects_bad_lines(self):
+        def fake_open(text):
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.read.return_value = text.encode()
+            return mock.patch.object(
+                ccc.urllib.request, "urlopen", return_value=response
+            )
+
+        url = "https://example.com"
+        with fake_open('{"BilledCost": 1}\n{"BilledCost": 2}\n'):
+            self.assertEqual(len(ccc._http(url, token="x", jsonl=True)), 2)
+        with fake_open(""):
+            self.assertEqual(ccc._http(url, token="x", jsonl=True), [])
+        with fake_open('{"BilledCost": 1'), self.assertRaises(ValueError):
+            ccc._http(url, token="x", jsonl=True)
 
     def test_http_refuses_plain_http(self):
         with self.assertRaises(ValueError):
