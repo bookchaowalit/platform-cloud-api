@@ -86,8 +86,12 @@ def _http(
     *,
     token: str,
     body: dict[str, Any] | None = None,
+    jsonl: bool = False,
 ) -> Any:
-    """One bounded HTTPS request with a bearer token; JSON in and out."""
+    """One bounded HTTPS request with a bearer token; JSON in and out.
+
+    With ``jsonl`` the body is JSON Lines and a list of records comes back.
+    """
     if not url.startswith("https://"):
         raise ValueError("only https URLs are allowed")
     request = urllib.request.Request(  # nosemgrep
@@ -108,6 +112,8 @@ def _http(
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         raise HttpError(exc.code, exc.read().decode("utf-8", "replace")) from None
+    if jsonl:
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
     return json.loads(raw) if raw.strip() else {}
 
 
@@ -322,16 +328,19 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     plan = (team.get("billing") or {}).get("plan")
     since = (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
-    charged = False
     try:
-        fetch(
+        # JSONL: one record per charge line; no records means nothing billed.
+        # A line that does not parse raises, so the lookup fails loudly.
+        records = fetch(
             f"https://api.vercel.com/v1/billing/charges?teamId={VERCEL_TEAM_ID}&from={since}&to={until}",
             token=token,
+            jsonl=True,
         )
-        charged = True
+        charged = any(isinstance(r, dict) and r for r in records)
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise
+        charged = False
     problems = []
     if plan != "hobby":
         problems.append(f"plan is {plan}, not hobby")
