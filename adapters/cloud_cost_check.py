@@ -15,7 +15,9 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
   prices; informational, it never alerts).
 * Cloudflare: paid subscriptions (any price above 0 alerts) and the R2 storage
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
-* Vercel: the team must stay on Hobby with no billing charges.
+* Vercel: the team plan must be ``VERCEL_PLAN`` (default ``pro``, the owner's
+  upgrade of 2026-12-13) and the charges billed in the last 30 days must stay
+  within ``VERCEL_BUDGET_USD`` (default 25: the $20 seat plus a margin).
 * Neon: every organization must stay on the free plan.
 * Railway volumes: any volume over ``RAILWAY_VOLUME_MAX_PCT`` (default 80) percent full
   alerts, so a filling volume (awesome-atlas grows ~60 MB a day) is seen weeks ahead.
@@ -336,20 +338,30 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
             token=token,
             jsonl=True,
         )
-        charged = any(isinstance(r, dict) and r for r in records)
+        charges = [r for r in records if isinstance(r, dict) and r]
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise
-        charged = False
+        charges = []
+    charged = bool(charges)
+    # FOCUS records: BilledCost is what the invoice charges. A charge line
+    # without a readable amount raises, so the lookup fails loudly.
+    billed = round(sum(float(r.get("BilledCost") or 0) for r in charges), 2)
+    expected = (os.environ.get("VERCEL_PLAN") or "pro").strip().lower()
+    budget = _budget("VERCEL_BUDGET_USD", 25.0)
     problems = []
-    if plan != "hobby":
-        problems.append(f"plan is {plan}, not hobby")
-    if charged:
-        problems.append("billing charges in the last 30 days")
+    if plan != expected:
+        problems.append(f"plan is {plan}, not {expected}")
+    if billed > budget:
+        problems.append(
+            f"billed ${billed:.2f} in the last 30 days > budget ${budget:.2f}"
+        )
     return {
         "provider": "vercel",
         "plan": plan,
         "charged": charged,
+        "billed_30d_usd": billed,
+        "budget_usd": budget,
         "problems": problems,
     }
 

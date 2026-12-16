@@ -86,7 +86,7 @@ Infisical login (`SECRETS_PROVIDER=infisical`):
 |---|---|---|
 | Railway | month-to-date usage of the workspace, projected to the end of the billing period | projected above `RAILWAY_BUDGET_USD` (35), spent at 80% of the workspace usage limit, or over the limit |
 | Cloudflare | account subscriptions, R2 storage estimate (`cloudflare_r2_usage`) | any subscription with a price above 0, R2 above `R2_BUDGET_USD` (3) |
-| Vercel | team plan, billing charges of the last 30 days | not Hobby, or any charge |
+| Vercel | team plan, billing charges of the last 30 days | plan other than `VERCEL_PLAN` (pro, since the upgrade of 2026-12-13), or billed above `VERCEL_BUDGET_USD` (25) |
 | Neon | plan of every organization | any plan other than free |
 
 Render is not read (no API key stored; its paid services are suspended).
