@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -324,6 +325,20 @@ def check_cloudflare(
     }
 
 
+def _billed_cost(record: dict[str, Any]) -> float:
+    """BilledCost of one charge line; a missing or unreadable amount raises."""
+    raw = record.get("BilledCost")
+    amount = math.nan
+    if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
+        try:
+            amount = float(raw)
+        except ValueError:
+            pass
+    if not math.isfinite(amount):
+        raise ValueError(f"Vercel charge line without a readable BilledCost: {raw!r}")
+    return amount
+
+
 def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str, Any]:
     token = _require(getter, "VERCEL_TOKEN")
     team = fetch(f"https://api.vercel.com/v2/teams/{VERCEL_TEAM_ID}", token=token)
@@ -346,16 +361,16 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     charged = bool(charges)
     # FOCUS records: BilledCost is what the invoice charges. A charge line
     # without a readable amount raises, so the lookup fails loudly.
-    billed = round(sum(float(r.get("BilledCost") or 0) for r in charges), 2)
+    total = sum(_billed_cost(r) for r in charges)
+    billed = round(total, 2)
     expected = (os.environ.get("VERCEL_PLAN") or "pro").strip().lower()
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
-    if billed > budget:
-        problems.append(
-            f"billed ${billed:.2f} in the last 30 days > budget ${budget:.2f}"
-        )
+    if total > budget:  # unrounded: a fraction of a cent over is still over
+        shown = f"{total:.2f}" if billed > budget else f"{total:.4f}"
+        problems.append(f"billed ${shown} in the last 30 days > budget ${budget:.2f}")
     return {
         "provider": "vercel",
         "plan": plan,

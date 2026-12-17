@@ -115,6 +115,8 @@ def make_fetch(
             assert jsonl
             if vercel_charged == "empty":
                 return []
+            if isinstance(vercel_charged, list):
+                return vercel_charged
             if vercel_charged:
                 return [
                     {"BilledCost": 20.0, "ServiceName": "Pro"},
@@ -219,6 +221,37 @@ class CloudCostCheckTest(unittest.TestCase):
         joined = " ".join(result["failed"])
         self.assertIn("vercel:plan is pro, not hobby", joined)
         self.assertIn("vercel:billed $21.00", joined)
+
+    def test_vercel_charge_without_readable_amount_fails_the_lookup(self):
+        for bad in (
+            {"ServiceName": "Pro"},
+            {"BilledCost": None},
+            {"BilledCost": ""},
+            {"BilledCost": "n/a"},
+            {"BilledCost": "nan"},
+            {"BilledCost": True},
+        ):
+            with self.subTest(bad=bad):
+                result = self.run_with(vercel_charged=[{"BilledCost": 20.0}, bad])
+                self.assertIn("lookup:vercel", result["failed"])
+
+    def test_vercel_zero_and_string_amounts_are_read(self):
+        result = self.run_with(
+            vercel_charged=[{"BilledCost": 0}, {"BilledCost": "12.50"}]
+        )
+        self.assertEqual(result["failed"], [])
+        vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
+        self.assertEqual(vercel["billed_30d_usd"], 12.5)
+
+    def test_vercel_fraction_of_a_cent_over_a_zero_budget_alerts(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=[{"BilledCost": 0.004}]), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $0.0040 in the last 30 days > budget $0.00",
+            result["failed"],
+        )
 
     def test_vercel_empty_charges_body_is_not_a_charge(self):
         result = self.run_with(vercel_charged="empty")
