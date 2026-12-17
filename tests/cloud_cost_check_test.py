@@ -249,9 +249,29 @@ class CloudCostCheckTest(unittest.TestCase):
                 secrets, make_fetch(vercel_charged=[{"BilledCost": 0.004}]), NOW, r2_ok
             )
         self.assertIn(
-            "vercel:billed $0.0040 in the last 30 days > budget $0.00",
+            "vercel:billed $0.004 in the last 30 days > budget $0.00",
             result["failed"],
         )
+
+    def test_vercel_tiny_overrun_shows_every_digit(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=[{"BilledCost": 1e-05}]), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $0.00001 in the last 30 days > budget $0.00",
+            result["failed"],
+        )
+
+    def test_vercel_cents_that_add_up_to_the_budget_do_not_alert(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0.3"}):
+            result = ccc.run_checks(
+                secrets,
+                make_fetch(vercel_charged=[{"BilledCost": 0.1}, {"BilledCost": 0.2}]),
+                NOW,
+                r2_ok,
+            )
+        self.assertEqual(result["failed"], [])
 
     def test_vercel_empty_charges_body_is_not_a_charge(self):
         result = self.run_with(vercel_charged="empty")

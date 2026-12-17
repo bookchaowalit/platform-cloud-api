@@ -41,6 +41,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -325,16 +326,19 @@ def check_cloudflare(
     }
 
 
-def _billed_cost(record: dict[str, Any]) -> float:
-    """BilledCost of one charge line; a missing or unreadable amount raises."""
+def _billed_cost(record: dict[str, Any]) -> Decimal:
+    """BilledCost of one charge line; a missing or unreadable amount raises.
+
+    Decimal from the amount's text, so cents add up exactly (0.1 + 0.2 == 0.3).
+    """
     raw = record.get("BilledCost")
-    amount = math.nan
+    amount = Decimal("NaN")
     if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
         try:
-            amount = float(raw)
-        except ValueError:
+            amount = Decimal(str(raw).strip())
+        except InvalidOperation:
             pass
-    if not math.isfinite(amount):
+    if not amount.is_finite():
         raise ValueError(f"Vercel charge line without a readable BilledCost: {raw!r}")
     return amount
 
@@ -361,15 +365,17 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     charged = bool(charges)
     # FOCUS records: BilledCost is what the invoice charges. A charge line
     # without a readable amount raises, so the lookup fails loudly.
-    total = sum(_billed_cost(r) for r in charges)
-    billed = round(total, 2)
+    total = sum((_billed_cost(r) for r in charges), Decimal(0))
+    billed = float(round(total, 2))
     expected = (os.environ.get("VERCEL_PLAN") or "pro").strip().lower()
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
-    if total > budget:  # unrounded: a fraction of a cent over is still over
-        shown = f"{total:.2f}" if billed > budget else f"{total:.4f}"
+    # Unrounded and exact: a fraction of a cent over is still over.
+    if math.isfinite(budget) and total > Decimal(str(budget)):
+        # Two decimals, or every digit when two would hide the overrun.
+        shown = f"{total:.2f}" if billed > budget else f"{total:f}"
         problems.append(f"billed ${shown} in the last 30 days > budget ${budget:.2f}")
     return {
         "provider": "vercel",
