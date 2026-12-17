@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -334,10 +335,8 @@ def _billed_cost(record: dict[str, Any]) -> Decimal:
     raw = record.get("BilledCost")
     amount = Decimal("NaN")
     if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
-        try:
+        with contextlib.suppress(InvalidOperation):
             amount = Decimal(str(raw).strip())
-        except InvalidOperation:
-            pass
     if not amount.is_finite():
         raise ValueError(f"Vercel charge line without a readable BilledCost: {raw!r}")
     return amount
