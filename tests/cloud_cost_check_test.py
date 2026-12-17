@@ -38,7 +38,7 @@ def make_fetch(
     railway_usage: float = 15.0,
     over_limit: bool = False,
     cf_price: float = 0,
-    vercel_plan: str = "hobby",
+    vercel_plan: str = "pro",
     vercel_charged: bool | str = False,
     neon_plan: str = "free",
     railway_breakdown_error: bool = False,
@@ -115,6 +115,8 @@ def make_fetch(
             assert jsonl
             if vercel_charged == "empty":
                 return []
+            if isinstance(vercel_charged, list):
+                return vercel_charged
             if vercel_charged:
                 return [
                     {"BilledCost": 20.0, "ServiceName": "Pro"},
@@ -135,6 +137,8 @@ class CloudCostCheckTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RAILWAY_BUDGET_USD", None)
             os.environ.pop("R2_BUDGET_USD", None)
+            os.environ.pop("VERCEL_PLAN", None)
+            os.environ.pop("VERCEL_BUDGET_USD", None)
             return ccc.run_checks(secrets, make_fetch(**kw), NOW, r2_ok)
 
     def test_railway_cost_by_project(self):
@@ -185,12 +189,89 @@ class CloudCostCheckTest(unittest.TestCase):
 
     def test_vercel_and_neon_leaving_free_alert(self):
         result = self.run_with(
-            vercel_plan="pro", vercel_charged=True, neon_plan="launch"
+            vercel_plan="enterprise", vercel_charged=True, neon_plan="launch"
         )
         joined = " ".join(result["failed"])
-        self.assertIn("vercel:plan is pro", joined)
-        self.assertIn("vercel:billing charges", joined)
+        self.assertIn("vercel:plan is enterprise, not pro", joined)
         self.assertIn("neon:Chaowalit is on plan launch", joined)
+
+    def test_vercel_pro_within_budget_is_ok(self):
+        result = self.run_with(vercel_charged=True)  # $20 seat + $1 usage
+        self.assertEqual(result["failed"], [])
+        vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
+        self.assertEqual(vercel["billed_30d_usd"], 21.0)
+        self.assertEqual(vercel["budget_usd"], 25.0)
+
+    def test_vercel_over_budget_alerts(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "20"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=True), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $21.00 in the last 30 days > budget $20.00", result["failed"]
+        )
+
+    def test_vercel_plan_can_be_pinned_back_to_hobby(self):
+        with mock.patch.dict(
+            os.environ, {"VERCEL_PLAN": "hobby", "VERCEL_BUDGET_USD": "0"}
+        ):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=True), NOW, r2_ok
+            )
+        joined = " ".join(result["failed"])
+        self.assertIn("vercel:plan is pro, not hobby", joined)
+        self.assertIn("vercel:billed $21.00", joined)
+
+    def test_vercel_charge_without_readable_amount_fails_the_lookup(self):
+        for bad in (
+            {"ServiceName": "Pro"},
+            {"BilledCost": None},
+            {"BilledCost": ""},
+            {"BilledCost": "n/a"},
+            {"BilledCost": "nan"},
+            {"BilledCost": True},
+        ):
+            with self.subTest(bad=bad):
+                result = self.run_with(vercel_charged=[{"BilledCost": 20.0}, bad])
+                self.assertIn("lookup:vercel", result["failed"])
+
+    def test_vercel_zero_and_string_amounts_are_read(self):
+        result = self.run_with(
+            vercel_charged=[{"BilledCost": 0}, {"BilledCost": "12.50"}]
+        )
+        self.assertEqual(result["failed"], [])
+        vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
+        self.assertEqual(vercel["billed_30d_usd"], 12.5)
+
+    def test_vercel_fraction_of_a_cent_over_a_zero_budget_alerts(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=[{"BilledCost": 0.004}]), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $0.004 in the last 30 days > budget $0.00",
+            result["failed"],
+        )
+
+    def test_vercel_tiny_overrun_shows_every_digit(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=[{"BilledCost": 1e-05}]), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $0.00001 in the last 30 days > budget $0.00",
+            result["failed"],
+        )
+
+    def test_vercel_cents_that_add_up_to_the_budget_do_not_alert(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0.3"}):
+            result = ccc.run_checks(
+                secrets,
+                make_fetch(vercel_charged=[{"BilledCost": 0.1}, {"BilledCost": 0.2}]),
+                NOW,
+                r2_ok,
+            )
+        self.assertEqual(result["failed"], [])
 
     def test_vercel_empty_charges_body_is_not_a_charge(self):
         result = self.run_with(vercel_charged="empty")
