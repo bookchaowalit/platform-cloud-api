@@ -38,7 +38,7 @@ def make_fetch(
     railway_usage: float = 15.0,
     over_limit: bool = False,
     cf_price: float = 0,
-    vercel_plan: str = "hobby",
+    vercel_plan: str = "pro",
     vercel_charged: bool | str = False,
     neon_plan: str = "free",
     railway_breakdown_error: bool = False,
@@ -115,6 +115,11 @@ def make_fetch(
             assert jsonl
             if vercel_charged == "empty":
                 return []
+            if vercel_charged == "big":
+                return [
+                    {"BilledCost": 20.0, "ServiceName": "Pro"},
+                    {"BilledCost": 30.0, "ServiceName": "Bandwidth"},
+                ]
             if vercel_charged:
                 return [
                     {"BilledCost": 20.0, "ServiceName": "Pro"},
@@ -185,16 +190,27 @@ class CloudCostCheckTest(unittest.TestCase):
 
     def test_vercel_and_neon_leaving_free_alert(self):
         result = self.run_with(
-            vercel_plan="pro", vercel_charged=True, neon_plan="launch"
+            vercel_plan="hobby", vercel_charged=True, neon_plan="launch"
         )
         joined = " ".join(result["failed"])
-        self.assertIn("vercel:plan is pro", joined)
-        self.assertIn("vercel:billing charges", joined)
+        self.assertIn("vercel:plan is hobby, not pro", joined)
         self.assertIn("neon:Chaowalit is on plan launch", joined)
+
+    def test_vercel_pro_within_budget_is_ok(self):
+        result = self.run_with(vercel_charged=True)
+        self.assertFalse([f for f in result["failed"] if f.startswith("vercel:")])
+        vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
+        self.assertEqual(vercel["billed_usd"], 21.0)
+
+    def test_vercel_over_budget_alerts(self):
+        result = self.run_with(vercel_charged="big")
+        self.assertIn(
+            "vercel:billed $50.00 in the last 30 days, over $25.00", result["failed"]
+        )
 
     def test_vercel_empty_charges_body_is_not_a_charge(self):
         result = self.run_with(vercel_charged="empty")
-        self.assertNotIn("vercel:billing charges in the last 30 days", result["failed"])
+        self.assertFalse([f for f in result["failed"] if f.startswith("vercel:")])
         vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
         self.assertFalse(vercel["charged"])
 
