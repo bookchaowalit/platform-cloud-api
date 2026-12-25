@@ -399,8 +399,8 @@ def neon_usage(
     for project_id in ids:
         try:
             project = read(f"/projects/{project_id}")["project"]
-        except HttpError as exc:  # one project must not hide the others
-            if exc.status != 404:  # 404: deleted since it was listed
+        except (HttpError, OSError) as exc:  # one project must not hide the others
+            if getattr(exc, "status", None) != 404:  # 404: deleted since it was listed
                 unread.append(f"project {project_id} could not be read: {exc}")
             continue
         period = project["consumption_period_start"]
