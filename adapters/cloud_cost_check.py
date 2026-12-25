@@ -367,34 +367,42 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
 
 
 def neon_sample(now: datetime) -> tuple[float, dict[str, dict[str, Any]]]:
-    """Age in days and Neon usage by project of the result saved ``NEON_RATE_DAYS`` days ago."""
-    day = now - timedelta(days=NEON_RATE_DAYS)
-    try:
-        saved = json.loads((STATE_DIR / f"{day:%Y-%m-%d}.json").read_text())
-        age = (now - datetime.fromisoformat(saved["checked_at"])) / timedelta(days=1)
-        neon = next(p for p in saved["providers"] if p["provider"] == "neon")
-        return age, {u["id"]: u for u in neon.get("usage", [])}
-    except (OSError, ValueError, KeyError, StopIteration):
-        return 0.0, {}
+    """Age in days and Neon usage by project of a saved result, about ``NEON_RATE_DAYS`` old."""
+    for days in (NEON_RATE_DAYS, NEON_RATE_DAYS - 1, NEON_RATE_DAYS + 1):
+        path = STATE_DIR / f"{now - timedelta(days=days):%Y-%m-%d}.json"
+        try:
+            saved = json.loads(path.read_text())
+            checked = datetime.fromisoformat(saved["checked_at"])
+            neon = next(p for p in saved["providers"] if p["provider"] == "neon")
+            sample = {u["id"]: u for u in neon["usage"]}
+        except (OSError, ValueError, KeyError, StopIteration):
+            continue  # no run that day, or it could not read Neon
+        return (now - checked) / timedelta(days=1), sample
+    return 0.0, {}
 
 
 def neon_usage(
     read: Callable[[str], Any], org: dict[str, Any], now: datetime
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], list[str]]:
     """Compute used by each project of one organization, projected to the period's end.
 
     The projection takes the faster of two paces: the average since the period began, and
     the last ``NEON_RATE_DAYS`` days, so a database that stops sleeping halfway through the
-    month is seen within days.
+    month is seen within days. The second list names the projects that could not be read.
     """
     listing = read(f"/projects?org_id={org['id']}&limit=400")
     ids = [p["id"] for p in listing.get("projects", [])]
     # Neon answers 200 with these left out of the list when its own lookup times out.
     ids += [i for i in listing.get("unavailable_project_ids") or [] if i not in ids]
     age, sample = neon_sample(now)
-    usage = []
+    usage, unread = [], []
     for project_id in ids:
-        project = read(f"/projects/{project_id}")["project"]
+        try:
+            project = read(f"/projects/{project_id}")["project"]
+        except HttpError as exc:  # one project must not hide the others
+            if exc.status != 404:  # 404: deleted since it was listed
+                unread.append(f"project {project_id} could not be read: {exc}")
+            continue
         period = project["consumption_period_start"]
         start = datetime.fromisoformat(period)
         end = datetime.fromisoformat(project["consumption_period_end"])
@@ -414,7 +422,7 @@ def neon_usage(
                 "cu_hours_per_day": pace,
             }
         )
-    return sorted(usage, key=lambda u: -u["projected_cu_hours"])
+    return sorted(usage, key=lambda u: -u["projected_cu_hours"]), unread
 
 
 def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str, Any]:
@@ -430,10 +438,16 @@ def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str,
     usage = []
     for org in orgs:
         if org.get("plan") == "free":  # a paid plan bills more hours, it does not stop
-            usage += neon_usage(read, org, now)
+            read_ok, unread = neon_usage(read, org, now)
+            usage += read_ok
+            problems += unread
     for u in usage:
-        if u["projected_cu_hours"] > limit and now.day > NEON_RATE_DAYS:
-            days = max(limit - u["cu_hours"], 0) / u["cu_hours_per_day"]
+        if u["cu_hours"] >= limit:
+            problems.append(
+                f"{u['project']} used all {limit:.0f} CU-hours and is stopped"
+            )
+        elif u["projected_cu_hours"] > limit and now.day > NEON_RATE_DAYS:
+            days = (limit - u["cu_hours"]) / u["cu_hours_per_day"]
             problems.append(
                 f"{u['project']} used {u['cu_hours']:.0f} of {limit:.0f} CU-hours and stops"
                 f" around {now + timedelta(days=days):%Y-%m-%d}"

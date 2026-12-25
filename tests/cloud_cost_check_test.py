@@ -47,6 +47,7 @@ def make_fetch(
     volume_used_mb: float = 3361,
     neon_cu_hours: float = 20.0,
     neon_listed: bool = True,
+    neon_broken: int = 0,
 ):
     def fetch(url: str, *, token: str, body: dict | None = None, jsonl: bool = False):
         assert token.startswith("token-")
@@ -145,7 +146,10 @@ def make_fetch(
         if "/projects?org_id=org-1" in url:
             if not neon_listed:
                 return {"projects": [], "unavailable_project_ids": ["quiet-sea-1"]}
-            return {"projects": [{"id": "quiet-sea-1"}]}
+            extra = [{"id": "broken-1"}] if neon_broken else []
+            return {"projects": [*extra, {"id": "quiet-sea-1"}]}
+        if url.endswith("/projects/broken-1"):
+            raise ccc.HttpError(neon_broken, "")
         if "neon" in url:
             return {
                 "organizations": [
@@ -216,6 +220,7 @@ class CloudCostCheckTest(unittest.TestCase):
         cu_hours: float,
         before: float | None = None,
         hours_ago: int = 72,
+        saved_days: int = 3,
         **kw,
     ):
         """The Neon result on a December day; ``before`` was used ``hours_ago`` earlier."""
@@ -231,7 +236,9 @@ class CloudCostCheckTest(unittest.TestCase):
                     "checked_at": (now - timedelta(hours=hours_ago)).isoformat(),
                     "providers": [{"provider": "neon", "usage": [usage]}],
                 }
-                (Path(tmp) / f"2026-12-{day - 3:02}.json").write_text(json.dumps(saved))
+                (Path(tmp) / f"2026-12-{day - saved_days:02}.json").write_text(
+                    json.dumps(saved)
+                )
             with (
                 mock.patch.object(ccc, "STATE_DIR", Path(tmp)),
                 mock.patch.dict(os.environ),
@@ -267,6 +274,22 @@ class CloudCostCheckTest(unittest.TestCase):
 
     def test_neon_project_left_out_of_the_list_is_still_read(self):
         self.assertTrue(self.neon_on(16, 60.0, neon_listed=False)["problems"])
+
+    def test_neon_uses_the_day_beside_a_missing_result(self):
+        result = self.neon_on(16, 48.0, before=36.0, hours_ago=48, saved_days=2)
+        self.assertTrue(result["problems"])
+
+    def test_neon_one_unreadable_project_does_not_hide_the_others(self):
+        broken = self.neon_on(16, 60.0, neon_broken=500)["problems"]
+        self.assertEqual(broken[0], "project broken-1 could not be read: HTTP 500")
+        self.assertIn("tasks used 60 of 100", broken[1])
+        self.assertEqual(len(self.neon_on(16, 60.0, neon_broken=404)["problems"]), 1)
+
+    def test_neon_used_up_alerts_from_the_first_day(self):
+        self.assertEqual(
+            self.neon_on(3, 100.0)["problems"],
+            ["tasks used all 100 CU-hours and is stopped"],
+        )
 
     def test_neon_first_days_of_a_month_do_not_alert(self):
         self.assertEqual(self.neon_on(2, 9.0)["problems"], [])
