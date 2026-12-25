@@ -305,8 +305,8 @@ class CloudCostCheckTest(unittest.TestCase):
             }
             with (
                 tempfile.TemporaryDirectory() as tmp,
-                mock.patch.object(ccc, "run_checks", lambda: result),
-                mock.patch.object(ccc, "post_heartbeat", lambda r: None),
+                mock.patch.object(ccc, "run_checks", return_value=result),
+                mock.patch.object(ccc, "post_heartbeat"),
                 mock.patch.object(ccc, "STATE_DIR", Path(tmp)),
             ):
                 return ccc.main(list(argv))
