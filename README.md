@@ -86,13 +86,14 @@ Infisical login (`SECRETS_PROVIDER=infisical`):
 |---|---|---|
 | Railway | month-to-date usage of the workspace, projected to the end of the billing period | projected above `RAILWAY_BUDGET_USD` (35), spent at 80% of the workspace usage limit, or over the limit |
 | Cloudflare | account subscriptions, R2 storage estimate (`cloudflare_r2_usage`) | any subscription with a price above 0, R2 above `R2_BUDGET_USD` (3) |
-| Vercel | team plan, billing charges of the last 30 days | plan other than `VERCEL_PLAN` (pro, since the upgrade of 2026-12-13), or billed above `VERCEL_BUDGET_USD` (25) |
-| Neon | plan of every organization | any plan other than free |
+| Vercel | team plan, billed cost of the last 30 days, and the usage of this billing period at list price carried on to its end at the rate of the last 3 days | plan other than `VERCEL_EXPECTED_PLAN` (pro; `VERCEL_PLAN` is read when it is not set), billed above `VERCEL_BUDGET_USD` (25), or on the way to a bill above it once the plan's credit (`VERCEL_CREDIT_USD`, 20) is used up (not in the first 3 days of a period) |
+| Neon | plan of every organization; compute used by each project, projected to the end of the billing period at its average pace or that of the last 3 days, whichever is faster | any plan other than free; a project projected above `NEON_FREE_CU_HOURS` (100, the free plan), where the database stops until the next period (not in the first 3 days of a month) |
 
 Render is not read (no API key stored; its paid services are suspended).
 It posts `{"ok", "failed", "projected_month_usd"}` to heartbeat `cloud-costs`
 of `platform-uptime-worker`: `ok:false` alerts at once, and no report for 3 days
-alerts too. Each run keeps the full result in
+alerts too. The job itself fails only when a provider could not be read or the heartbeat was not
+recorded, not for a budget finding. Each run keeps the full result in
 `~/.local/state/cloud-cost-check/<date>.json`. Secret values stay in memory.
 
 The Railway result also lists the cost of each project this billing period

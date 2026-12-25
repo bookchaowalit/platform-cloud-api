@@ -15,10 +15,15 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
   prices; informational, it never alerts).
 * Cloudflare: paid subscriptions (any price above 0 alerts) and the R2 storage
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
-* Vercel: the team plan must be ``VERCEL_PLAN`` (default ``pro``, the owner's
-  upgrade of 2026-12-13) and the charges billed in the last 30 days must stay
-  within ``VERCEL_BUDGET_USD`` (default 25: the $20 seat plus a margin).
-* Neon: every organization must stay on the free plan.
+* Vercel: the team stays on the expected plan (``VERCEL_EXPECTED_PLAN``, default ``pro``:
+  owner decision 2026-12-21; ``VERCEL_PLAN`` is read when it is not set)
+  and its billed cost over the last 30 days stays within
+  ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage). The usage the plan's
+  credit pays for (``VERCEL_CREDIT_USD``, default 20) is not billed, so it is read at list price
+  and carried on to the end of the period: a bill over budget is seen before the credit is gone.
+* Neon: every organization must stay on the free plan, and no project may be on
+  the way to use more than ``NEON_FREE_CU_HOURS`` (100) before its period ends:
+  the database then stops until the next period (empire-platform, 2026-12).
 * Railway volumes: any volume over ``RAILWAY_VOLUME_MAX_PCT`` (default 80) percent full
   alerts, so a filling volume (awesome-atlas grows ~60 MB a day) is seen weeks ahead.
 
@@ -65,8 +70,14 @@ RAILWAY_PRICES = {
     "NETWORK_TX_GB": 0.05,  # GB of egress
     "DISK_USAGE_GB": 0.000003472222222,  # volume GB-minute ($0.15 / GB / month)
 }
+NEON_API = "https://console.neon.tech/api/v2"
+NEON_RATE_DAYS = 3  # a project's recent pace is measured over this many days
 RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
+VERCEL_PLAN_USD = 20.0  # one Pro seat, as billed (more seats: set VERCEL_PLAN_USD); the plan's credit covers the first $20 of usage (vercel.com/docs/plans/pro-plan)
+VERCEL_RATE_DAYS = 3
+VERCEL_CHARGE_LAG = timedelta(days=2)
+VERCEL_TOP_PROJECTS = 5
 HEARTBEAT_URL = "https://monitor.bookchaowalit.com/heartbeat/cloud-costs"
 HEARTBEAT_SECRET_PATH = "/monitoring"
 STATE_DIR = Path(
@@ -322,6 +333,7 @@ def check_cloudflare(
         "subscriptions": len(subs),
         "paid_subscriptions": paid,
         "r2_estimate_usd": estimate,
+        "incomplete": estimate is None,
         "budget_usd": budget,
         "problems": problems,
     }
@@ -342,11 +354,67 @@ def _billed_cost(record: dict[str, Any]) -> Decimal:
     return amount
 
 
+def vercel_forecast(
+    lines: list[dict[str, Any]], now: datetime
+) -> dict[str, Any] | None:
+    """Usage of the running billing period at list price, carried on to its end at the rate of its
+    last ``VERCEL_RATE_DAYS`` days. None in the first days of a period: one busy day says little."""
+    usage = [
+        r
+        for r in lines
+        if r.get("ChargeCategory") == "Usage" and r.get("BillingPeriodStart")
+    ]
+    if not usage:
+        return None
+
+    def when(record: dict[str, Any], key: str) -> datetime:
+        return datetime.fromisoformat(str(record[key]))
+
+    start = max(when(r, "BillingPeriodStart") for r in usage)
+    usage = [r for r in usage if when(r, "BillingPeriodStart") == start]
+    end = max(when(r, "BillingPeriodEnd") for r in usage)
+    if end <= now:  # the running period has no usage yet
+        return None
+
+    def day_of(moment: datetime) -> int:
+        # rounded: Vercel's days follow Pacific time, so a clock change moves them by an hour
+        return round((moment - start) / timedelta(days=1))
+
+    per_day: dict[int, float] = {}
+    projects: dict[str, float] = {}
+    for r in usage:
+        cost = float(r.get("ListCost") or 0)
+        day = day_of(when(r, "ChargePeriodStart"))
+        per_day[day] = per_day.get(day, 0.0) + cost
+        name = (r.get("Tags") or {}).get("ProjectName") or "-"
+        projects[name] = projects.get(name, 0.0) + cost
+    # Whole days seen. The charges lag by about a day; but a day without usage has no line at all, so
+    # an old last line means idle days, not a longer lag.
+    seen = max(max(per_day) + 1, (now - VERCEL_CHARGE_LAG - start).days)
+    if seen < VERCEL_RATE_DAYS:
+        return None
+    rate = (
+        sum(per_day.get(d, 0.0) for d in range(seen - VERCEL_RATE_DAYS, seen))
+        / VERCEL_RATE_DAYS
+    )
+    used = sum(per_day.values())
+    top = sorted(projects.items(), key=lambda x: -x[1])[:VERCEL_TOP_PROJECTS]
+    return {
+        "usage_usd": round(used, 2),
+        "usage_per_day_usd": round(rate, 2),
+        "projected_usage_usd": round(used + rate * max(day_of(end) - seen, 0), 2),
+        "period_end": end.isoformat(),
+        "top_projects": [{"project": n, "usage_usd": round(c, 2)} for n, c in top],
+    }
+
+
 def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str, Any]:
     token = _require(getter, "VERCEL_TOKEN")
     team = fetch(f"https://api.vercel.com/v2/teams/{VERCEL_TEAM_ID}", token=token)
     plan = (team.get("billing") or {}).get("plan")
-    since = (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00.000Z")
+    month_ago = f"{now - timedelta(days=30):%Y-%m-%dT00:00:00.000Z}"
+    # a billing period has up to 31 days, and the forecast needs all of it
+    since = (now - timedelta(days=33)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
     try:
         # JSONL: one record per charge line; no records means nothing billed.
@@ -356,18 +424,30 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
             token=token,
             jsonl=True,
         )
-        charges = [r for r in records if isinstance(r, dict) and r]
+        lines = [r for r in records if isinstance(r, dict) and r]
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise
-        charges = []
-    charged = bool(charges)
+        lines = []
+    charged = bool(lines)
     # FOCUS records: BilledCost is what the invoice charges. A charge line
     # without a readable amount raises, so the lookup fails loudly.
-    total = sum((_billed_cost(r) for r in charges), Decimal(0))
+    total = sum(
+        (
+            _billed_cost(r)
+            for r in lines
+            if str(r.get("ChargePeriodStart") or month_ago) >= month_ago
+        ),
+        Decimal(0),
+    )
     billed = float(round(total, 2))
-    expected = (os.environ.get("VERCEL_PLAN") or "pro").strip().lower()
+    expected = (
+        os.environ.get("VERCEL_EXPECTED_PLAN", "").strip()
+        or os.environ.get("VERCEL_PLAN", "").strip()
+        or "pro"
+    ).lower()
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
+    plan_usd = _budget("VERCEL_PLAN_USD", VERCEL_PLAN_USD)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
@@ -375,25 +455,135 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     if math.isfinite(budget) and total > Decimal(str(budget)):
         # Two decimals, or every digit when two would hide the overrun.
         shown = f"{total:.2f}" if billed > budget else f"{total:f}"
-        problems.append(f"billed ${shown} in the last 30 days > budget ${budget:.2f}")
+        problems.append(f"billed ${shown} in the last 30 days, over ${budget:.2f}")
+    forecast = vercel_forecast(lines, now)
+    if forecast:
+        over = max(
+            forecast["projected_usage_usd"] - _budget("VERCEL_CREDIT_USD", 20.0), 0.0
+        )
+        forecast["projected_bill_usd"] = round(plan_usd + over, 2)
+        if forecast["projected_bill_usd"] > budget:
+            top = ", ".join(p["project"] for p in forecast["top_projects"][:3])
+            problems.append(
+                f"usage ${forecast['usage_usd']:.2f} so far, ${forecast['usage_per_day_usd']:.2f} a day: "
+                f"on the way to a bill of ${forecast['projected_bill_usd']:.2f}, over ${budget:.2f} (most: {top})"
+            )
     return {
         "provider": "vercel",
         "plan": plan,
         "charged": charged,
+        "billed_usd": billed,
         "billed_30d_usd": billed,
+        "forecast": forecast,
+        "projected_usd": forecast["projected_bill_usd"]
+        if forecast
+        else plan_usd
+        if plan == "pro"
+        else 0.0,
         "budget_usd": budget,
         "problems": problems,
     }
 
 
-def check_neon(getter: SecretGetter, fetch: Fetcher) -> dict[str, Any]:
+def neon_sample(now: datetime) -> tuple[float, dict[str, dict[str, Any]]]:
+    """Age in days and Neon usage by project of a saved result, about ``NEON_RATE_DAYS`` old."""
+    for days in (NEON_RATE_DAYS, NEON_RATE_DAYS - 1, NEON_RATE_DAYS + 1):
+        path = STATE_DIR / f"{now - timedelta(days=days):%Y-%m-%d}.json"
+        try:
+            saved = json.loads(path.read_text())
+            checked = datetime.fromisoformat(saved["checked_at"])
+            neon = next(p for p in saved["providers"] if p["provider"] == "neon")
+            sample = {u["id"]: u for u in neon["usage"]}
+        except (OSError, ValueError, KeyError, StopIteration):
+            continue  # no run that day, or it could not read Neon
+        return (now - checked) / timedelta(days=1), sample
+    return 0.0, {}
+
+
+def neon_usage(
+    read: Callable[[str], Any], org: dict[str, Any], now: datetime
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compute used by each project of one organization, projected to the period's end.
+
+    The projection takes the faster of two paces: the average since the period began, and
+    the last ``NEON_RATE_DAYS`` days, so a database that stops sleeping halfway through the
+    month is seen within days. The second list names the projects that could not be read.
+    """
+    listing = read(f"/projects?org_id={org['id']}&limit=400")
+    ids = [p["id"] for p in listing.get("projects", [])]
+    # Neon answers 200 with these left out of the list when its own lookup times out.
+    ids += [i for i in listing.get("unavailable_project_ids") or [] if i not in ids]
+    age, sample = neon_sample(now)
+    usage, unread = [], []
+    for project_id in ids:
+        try:
+            project = read(f"/projects/{project_id}")["project"]
+        except (HttpError, OSError) as exc:  # one project must not hide the others
+            if getattr(exc, "status", None) != 404:  # 404: deleted since it was listed
+                unread.append(f"project {project_id} could not be read: {exc}")
+            continue
+        period = project["consumption_period_start"]
+        start = datetime.fromisoformat(period)
+        end = datetime.fromisoformat(project["consumption_period_end"])
+        used = float(project["compute_time_seconds"]) / 3600
+        pace = used / max((now - start) / timedelta(days=1), 1.0)
+        before = sample.get(project_id)
+        if before and before["period_start"] == period and age >= 1:
+            pace = max(pace, (used - float(before["cu_hours"])) / age)
+        left = max((end - now) / timedelta(days=1), 0.0)
+        usage.append(
+            {
+                "id": project_id,
+                "project": project.get("name", project_id),
+                "period_start": period,
+                "cu_hours": used,
+                "projected_cu_hours": used + pace * left,
+                "cu_hours_per_day": pace,
+            }
+        )
+    return sorted(usage, key=lambda u: -u["projected_cu_hours"]), unread
+
+
+def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str, Any]:
     token = _require(getter, "NEON_API_KEY")
-    orgs = fetch(
-        "https://console.neon.tech/api/v2/users/me/organizations", token=token
-    ).get("organizations", [])
+
+    def read(path: str) -> Any:
+        return fetch(NEON_API + path, token=token)
+
+    orgs = read("/users/me/organizations").get("organizations", [])
     plans = {o.get("name", "?"): o.get("plan") for o in orgs}
     problems = [f"{n} is on plan {p}" for n, p in plans.items() if p != "free"]
-    return {"provider": "neon", "plans": plans, "problems": problems}
+    limit = _budget("NEON_FREE_CU_HOURS", 100.0)
+    usage = []
+    incomplete = False
+    for org in orgs:
+        if org.get("plan") == "free":  # a paid plan bills more hours, it does not stop
+            read_ok, unread = neon_usage(read, org, now)
+            usage += read_ok
+            problems += unread
+            incomplete = incomplete or bool(unread)
+    for u in usage:
+        if u["cu_hours"] >= limit:
+            problems.append(
+                f"{u['project']} used all {limit:.0f} CU-hours and is stopped"
+            )
+        elif u["projected_cu_hours"] > limit and now.day > NEON_RATE_DAYS:
+            days = (limit - u["cu_hours"]) / u["cu_hours_per_day"]
+            problems.append(
+                f"{u['project']} used {u['cu_hours']:.0f} of {limit:.0f} CU-hours and stops"
+                f" around {now + timedelta(days=days):%Y-%m-%d}"
+            )
+    shown = [
+        {k: round(v, 2) if isinstance(v, float) else v for k, v in u.items()}
+        for u in usage
+    ]
+    return {
+        "provider": "neon",
+        "plans": plans,
+        "usage": shown,
+        "incomplete": incomplete,
+        "problems": problems,
+    }
 
 
 def run_checks(
@@ -407,7 +597,7 @@ def run_checks(
         ("railway", lambda: check_railway(getter, fetch, now)),
         ("cloudflare", lambda: check_cloudflare(getter, fetch, r2)),
         ("vercel", lambda: check_vercel(getter, fetch, now)),
-        ("neon", lambda: check_neon(getter, fetch)),
+        ("neon", lambda: check_neon(getter, fetch, now)),
         ("railway-volumes", lambda: check_railway_volumes(getter, fetch)),
     ]
     providers, failed = [], []
@@ -427,6 +617,7 @@ def run_checks(
         "schema_version": SCHEMA,
         "checked_at": now.isoformat(),
         "ok": not failed,
+        "incomplete": any("error" in p or p.get("incomplete") for p in providers),
         "failed": failed,
         "projected_month_usd": round(monthly, 2),
         "providers": providers,
@@ -465,13 +656,20 @@ def main(argv: list[str] | None = None) -> int:
     result = run_checks()
     for p in result["providers"]:
         summary = {
-            k: v for k, v in p.items() if k not in ("provider", "problems", "projects")
+            k: v
+            for k, v in p.items()
+            if k not in ("provider", "problems", "projects", "usage")
         }
         print(f"{p['provider']:10} {json.dumps(summary, ensure_ascii=False)}")
         for proj in (p.get("projects") or [])[:10]:
             print(
                 f"{'':10} {proj['project']:32} ${proj['spent_usd']:.2f}"
                 f" (projected ${proj['projected_usd']:.2f})"
+            )
+        for u in (p.get("usage") or [])[:5]:
+            print(
+                f"{'':10} {u['project']:32} {u['cu_hours']:.1f} CU-hours"
+                f" (projected {u['projected_cu_hours']:.0f})"
             )
         for problem in p["problems"]:
             print(f"{'':10} PROBLEM {problem}")
@@ -487,6 +685,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"heartbeat NOT recorded: {str(exc)[:200]}", file=sys.stderr)
             return 1
+        # A budget finding is in the heartbeat, which alerts the owner. The job itself worked: a failed
+        # unit would only make the auto-repair start an AI session on it every day.
+        # What could not be read is still a failure.
+        return 1 if result["incomplete"] else 0
     return 0 if result["ok"] else 1
 
 
