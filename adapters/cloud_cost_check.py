@@ -70,7 +70,7 @@ NEON_API = "https://console.neon.tech/api/v2"
 NEON_RATE_DAYS = 3  # a project's recent pace is measured over this many days
 RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
-VERCEL_SEAT_USD = 20.0  # one Pro seat; the plan's credit covers the first $20 of usage (vercel.com/docs/plans/pro-plan)
+VERCEL_PLAN_USD = 20.0  # one Pro seat, as billed (more seats: set VERCEL_PLAN_USD); the plan's credit covers the first $20 of usage (vercel.com/docs/plans/pro-plan)
 VERCEL_RATE_DAYS = 3
 VERCEL_CHARGE_LAG = timedelta(days=2)
 VERCEL_TOP_PROJECTS = 5
@@ -421,6 +421,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     )
     expected = os.environ.get("VERCEL_EXPECTED_PLAN", "pro").strip().lower() or "pro"
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
+    plan_usd = _budget("VERCEL_PLAN_USD", VERCEL_PLAN_USD)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
@@ -431,7 +432,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         over = max(
             forecast["projected_usage_usd"] - _budget("VERCEL_CREDIT_USD", 20.0), 0.0
         )
-        forecast["projected_bill_usd"] = round(VERCEL_SEAT_USD + over, 2)
+        forecast["projected_bill_usd"] = round(plan_usd + over, 2)
         if forecast["projected_bill_usd"] > budget:
             top = ", ".join(p["project"] for p in forecast["top_projects"][:3])
             problems.append(
@@ -446,7 +447,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         "forecast": forecast,
         "projected_usd": forecast["projected_bill_usd"]
         if forecast
-        else VERCEL_SEAT_USD
+        else plan_usd
         if plan == "pro"
         else 0.0,
         "budget_usd": budget,

@@ -454,6 +454,11 @@ class CloudCostCheckTest(unittest.TestCase):
             total = self.run_with(vercel_charged=True)["projected_month_usd"]
         self.assertAlmostEqual(total - without, 10.0)  # 30 instead of the seat
 
+    def test_vercel_more_seats_raise_the_projected_bill(self):
+        with mock.patch.dict(os.environ, {"VERCEL_PLAN_USD": "40"}):
+            result = self.vercel_with(self.vercel_days([1.0] * 12))
+        self.assertEqual(result["projected_usd"], 51.0)  # 40 + 31 of usage - 20 credit
+
     def test_vercel_usage_inside_the_credit_does_not_alert(self):
         result = self.vercel_with(self.vercel_days([0.6] * 12))
         self.assertEqual(result["forecast"]["projected_bill_usd"], 20.0)
