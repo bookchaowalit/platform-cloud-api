@@ -366,18 +366,16 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     }
 
 
-def neon_used_before(day: datetime, period_start: str) -> dict[str, float]:
-    """CU-hours of each project in the result this check saved on ``day``, same period only."""
+def neon_sample(now: datetime) -> tuple[float, dict[str, dict[str, Any]]]:
+    """Age in days and Neon usage by project of the result saved ``NEON_RATE_DAYS`` days ago."""
+    day = now - timedelta(days=NEON_RATE_DAYS)
     try:
         saved = json.loads((STATE_DIR / f"{day:%Y-%m-%d}.json").read_text())
+        age = (now - datetime.fromisoformat(saved["checked_at"])) / timedelta(days=1)
         neon = next(p for p in saved["providers"] if p["provider"] == "neon")
-        return {
-            u["id"]: float(u["cu_hours"])
-            for u in neon.get("usage", [])
-            if u["period_start"] == period_start
-        }
+        return age, {u["id"]: u for u in neon.get("usage", [])}
     except (OSError, ValueError, KeyError, StopIteration):
-        return {}
+        return 0.0, {}
 
 
 def neon_usage(
@@ -389,28 +387,31 @@ def neon_usage(
     the last ``NEON_RATE_DAYS`` days, so a database that stops sleeping halfway through the
     month is seen within days.
     """
+    listing = read(f"/projects?org_id={org['id']}&limit=400")
+    ids = [p["id"] for p in listing.get("projects", [])]
+    # Neon answers 200 with these left out of the list when its own lookup times out.
+    ids += [i for i in listing.get("unavailable_project_ids") or [] if i not in ids]
+    age, sample = neon_sample(now)
     usage = []
-    for listed in read(f"/projects?org_id={org['id']}&limit=400").get("projects", []):
-        project = read(f"/projects/{listed['id']}")["project"]
-        start = datetime.fromisoformat(project["consumption_period_start"])
+    for project_id in ids:
+        project = read(f"/projects/{project_id}")["project"]
+        period = project["consumption_period_start"]
+        start = datetime.fromisoformat(period)
         end = datetime.fromisoformat(project["consumption_period_end"])
         used = float(project["compute_time_seconds"]) / 3600
-        elapsed = max((now - start) / timedelta(days=1), 1.0)
-        pace = used / elapsed
-        before = neon_used_before(
-            now - timedelta(days=NEON_RATE_DAYS), project["consumption_period_start"]
-        ).get(project["id"])
-        if before is not None:
-            pace = max(pace, (used - before) / NEON_RATE_DAYS)
+        pace = used / max((now - start) / timedelta(days=1), 1.0)
+        before = sample.get(project_id)
+        if before and before["period_start"] == period and age >= 1:
+            pace = max(pace, (used - float(before["cu_hours"])) / age)
         left = max((end - now) / timedelta(days=1), 0.0)
         usage.append(
             {
-                "id": project["id"],
-                "project": project.get("name", project["id"]),
-                "period_start": project["consumption_period_start"],
-                "cu_hours": round(used, 2),
-                "projected_cu_hours": round(used + pace * left, 1),
-                "cu_hours_per_day": round(pace, 2),
+                "id": project_id,
+                "project": project.get("name", project_id),
+                "period_start": period,
+                "cu_hours": used,
+                "projected_cu_hours": used + pace * left,
+                "cu_hours_per_day": pace,
             }
         )
     return sorted(usage, key=lambda u: -u["projected_cu_hours"])
@@ -437,7 +438,11 @@ def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str,
                 f"{u['project']} used {u['cu_hours']:.0f} of {limit:.0f} CU-hours and stops"
                 f" around {now + timedelta(days=days):%Y-%m-%d}"
             )
-    return {"provider": "neon", "plans": plans, "usage": usage, "problems": problems}
+    shown = [
+        {k: round(v, 2) if isinstance(v, float) else v for k, v in u.items()}
+        for u in usage
+    ]
+    return {"provider": "neon", "plans": plans, "usage": shown, "problems": problems}
 
 
 def run_checks(

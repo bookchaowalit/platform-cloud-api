@@ -8,7 +8,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +46,7 @@ def make_fetch(
     railway_breakdown_error: bool = False,
     volume_used_mb: float = 3361,
     neon_cu_hours: float = 20.0,
+    neon_listed: bool = True,
 ):
     def fetch(url: str, *, token: str, body: dict | None = None, jsonl: bool = False):
         assert token.startswith("token-")
@@ -142,6 +143,8 @@ def make_fetch(
                 }
             }
         if "/projects?org_id=org-1" in url:
+            if not neon_listed:
+                return {"projects": [], "unavailable_project_ids": ["quiet-sea-1"]}
             return {"projects": [{"id": "quiet-sea-1"}]}
         if "neon" in url:
             return {
@@ -207,9 +210,16 @@ class CloudCostCheckTest(unittest.TestCase):
         result = self.run_with(cf_price=5)
         self.assertIn("cloudflare:paid subscription: R2 Paid 5 USD", result["failed"])
 
-    def neon_on(self, day: int, cu_hours: float, before: float | None = None):
-        """The Neon result on a December day; ``before`` was used 3 days earlier."""
-        now = datetime(2026, 12, day, tzinfo=UTC)
+    def neon_on(
+        self,
+        day: int,
+        cu_hours: float,
+        before: float | None = None,
+        hours_ago: int = 72,
+        **kw,
+    ):
+        """The Neon result on a December day; ``before`` was used ``hours_ago`` earlier."""
+        now = datetime(2026, 12, day, 2, tzinfo=UTC)
         with tempfile.TemporaryDirectory() as tmp:
             if before is not None:
                 usage = {
@@ -217,16 +227,23 @@ class CloudCostCheckTest(unittest.TestCase):
                     "cu_hours": before,
                     "period_start": "2026-12-01T00:00:00Z",
                 }
-                saved = {"providers": [{"provider": "neon", "usage": [usage]}]}
+                saved = {
+                    "checked_at": (now - timedelta(hours=hours_ago)).isoformat(),
+                    "providers": [{"provider": "neon", "usage": [usage]}],
+                }
                 (Path(tmp) / f"2026-12-{day - 3:02}.json").write_text(json.dumps(saved))
-            with mock.patch.object(ccc, "STATE_DIR", Path(tmp)):
-                fetch = make_fetch(neon_cu_hours=cu_hours)
+            with (
+                mock.patch.object(ccc, "STATE_DIR", Path(tmp)),
+                mock.patch.dict(os.environ),
+            ):
+                os.environ.pop("NEON_FREE_CU_HOURS", None)
+                fetch = make_fetch(neon_cu_hours=cu_hours, **kw)
                 return ccc.check_neon(secrets, fetch, now)
 
     def test_neon_project_within_the_free_hours_is_ok(self):
         result = self.neon_on(16, 45.0)
         self.assertEqual(result["problems"], [])
-        self.assertEqual(result["usage"][0]["projected_cu_hours"], 93.0)
+        self.assertEqual(result["usage"][0]["projected_cu_hours"], 92.49)
 
     def test_neon_project_that_will_run_out_alerts_with_the_day(self):
         result = self.neon_on(16, 60.0)
@@ -242,6 +259,14 @@ class CloudCostCheckTest(unittest.TestCase):
             self.neon_on(16, 48.0, before=30.0)["problems"],
             ["tasks used 48 of 100 CU-hours and stops around 2026-12-24"],
         )
+
+    def test_neon_pace_counts_the_real_time_since_the_saved_result(self):
+        # Saved late, 56 hours ago: 8.5 CU-hours is then 3.6 a day, not 2.8.
+        self.assertTrue(self.neon_on(16, 48.0, before=39.5, hours_ago=56)["problems"])
+        self.assertEqual(self.neon_on(16, 48.0, before=39.5)["problems"], [])
+
+    def test_neon_project_left_out_of_the_list_is_still_read(self):
+        self.assertTrue(self.neon_on(16, 60.0, neon_listed=False)["problems"])
 
     def test_neon_first_days_of_a_month_do_not_alert(self):
         self.assertEqual(self.neon_on(2, 9.0)["problems"], [])
