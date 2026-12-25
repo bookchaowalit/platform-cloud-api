@@ -195,7 +195,9 @@ class CloudCostCheckTest(unittest.TestCase):
         railway = result["providers"][0]
         # 15 USD after half the period projects to 30 USD.
         self.assertAlmostEqual(railway["projected_usd"], 30.0, places=1)
-        self.assertAlmostEqual(result["projected_month_usd"], 30.96, places=1)
+        self.assertAlmostEqual(
+            result["projected_month_usd"], 50.96, places=1
+        )  # + the Vercel seat
 
     def test_railway_projection_over_budget(self):
         result = self.run_with(railway_usage=20.0)
@@ -295,9 +297,10 @@ class CloudCostCheckTest(unittest.TestCase):
         self.assertEqual(self.neon_on(2, 9.0)["problems"], [])
 
     def test_a_reported_finding_is_not_a_failed_job(self):
-        def ends_with(failed: list[str], *argv: str) -> int:
+        def ends_with(failed: list[str], *argv: str, incomplete: bool = False) -> int:
             result = {
                 "ok": not failed,
+                "incomplete": incomplete,
                 "failed": failed,
                 "providers": [],
                 "projected_month_usd": 1,
@@ -313,10 +316,22 @@ class CloudCostCheckTest(unittest.TestCase):
 
         self.assertEqual(ends_with([]), 0)
         self.assertEqual(ends_with(["vercel:over budget"]), 0)
-        self.assertEqual(ends_with(["vercel:over budget", "lookup:neon"]), 1)
-        self.assertEqual(ends_with(["neon:project a could not be read: 500"]), 1)
-        self.assertEqual(ends_with(["cloudflare:R2 estimate unavailable (x)"]), 1)
+        self.assertEqual(ends_with(["neon:lookup: warehouse used all"]), 0)
+        self.assertEqual(ends_with(["lookup:neon"], incomplete=True), 1)
         self.assertEqual(ends_with(["vercel:over budget"], "--dry-run"), 1)
+
+    def test_a_run_that_could_not_read_something_is_incomplete(self):
+        def lost(**_: object) -> dict:
+            return {"status": "error"}
+
+        def broken(name: str) -> str | None:
+            return None if name == "VERCEL_TOKEN" else secrets(name)
+
+        self.assertFalse(self.run_with(vercel_charged="big")["incomplete"])
+        self.assertTrue(self.run_with(neon_broken=1)["incomplete"])
+        for getter, r2 in ((broken, r2_ok), (secrets, lost)):
+            result = ccc.run_checks(getter=getter, fetch=make_fetch(), now=NOW, r2=r2)
+            self.assertTrue(result["incomplete"])
 
     def test_vercel_and_neon_leaving_free_alert(self):
         result = self.run_with(
@@ -394,6 +409,36 @@ class CloudCostCheckTest(unittest.TestCase):
         days[-1]["ChargePeriodStart"] = "2026-12-24T07:00:00.000Z"
         self.assertEqual(self.vercel_with(days)["forecast"]["usage_per_day_usd"], 2.5)
 
+    def test_vercel_rate_is_of_whole_days_when_the_last_ones_are_idle(self):
+        # $4 on Dec 19, nothing on the 20th, $0.30 on the 21st, idle since: 9 whole days are seen
+        days = self.vercel_days([0.0] * 6 + [4.0, 0.0, 0.3])
+        result = self.vercel_with([days[6], days[8]])
+        self.assertEqual(result["forecast"]["usage_per_day_usd"], 1.43)
+        self.assertEqual(result["forecast"]["projected_bill_usd"], 35.83)
+
+    def test_vercel_a_period_that_ended_gives_no_forecast(self):
+        old = [
+            {**r, "BillingPeriodEnd": "2026-12-20T08:00:00.000Z"}
+            for r in self.vercel_days([9.0] * 6)
+        ]
+        result = self.vercel_with(old)
+        self.assertIsNone(result["forecast"])
+        self.assertEqual(result["projected_usd"], 20.0)
+        self.assertEqual(result["problems"], [])
+
+    def test_vercel_reads_the_whole_period_but_bills_30_days(self):
+        seen = []
+
+        def fetch(url: str, **_: object):
+            seen.append(url)
+            old = {"BilledCost": 40.0, "ChargePeriodStart": "2026-12-13T08:00:00.000Z"}
+            new = {"BilledCost": 1.0, "ChargePeriodStart": "2027-01-10T08:00:00.000Z"}
+            return [old, new] if "charges" in url else {"billing": {"plan": "pro"}}
+
+        now = datetime(2027, 1, 13, 1, tzinfo=UTC)
+        self.assertEqual(ccc.check_vercel(secrets, fetch, now)["billed_usd"], 1.0)
+        self.assertIn("from=2026-12-11T", seen[-1])
+
     def test_vercel_forecast_is_part_of_the_monthly_total(self):
         without = self.run_with(vercel_charged="empty")["projected_month_usd"]
         with mock.patch.object(
@@ -407,7 +452,7 @@ class CloudCostCheckTest(unittest.TestCase):
             },
         ):
             total = self.run_with(vercel_charged=True)["projected_month_usd"]
-        self.assertAlmostEqual(total - without, 30.0)
+        self.assertAlmostEqual(total - without, 10.0)  # 30 instead of the seat
 
     def test_vercel_usage_inside_the_credit_does_not_alert(self):
         result = self.vercel_with(self.vercel_days([0.6] * 12))
