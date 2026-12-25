@@ -87,7 +87,7 @@ Infisical login (`SECRETS_PROVIDER=infisical`):
 | Railway | month-to-date usage of the workspace, projected to the end of the billing period | projected above `RAILWAY_BUDGET_USD` (35), spent at 80% of the workspace usage limit, or over the limit |
 | Cloudflare | account subscriptions, R2 storage estimate (`cloudflare_r2_usage`) | any subscription with a price above 0, R2 above `R2_BUDGET_USD` (3) |
 | Vercel | team plan, billing charges of the last 30 days | not Hobby, or any charge |
-| Neon | plan of every organization | any plan other than free |
+| Neon | plan of every organization; compute used by each project, projected to the end of the billing period at its average pace or that of the last 3 days, whichever is faster | any plan other than free; a project projected above `NEON_FREE_CU_HOURS` (100, the free plan), where the database stops until the next period (not in the first 3 days of a month) |
 
 Render is not read (no API key stored; its paid services are suspended).
 It posts `{"ok", "failed", "projected_month_usd"}` to heartbeat `cloud-costs`

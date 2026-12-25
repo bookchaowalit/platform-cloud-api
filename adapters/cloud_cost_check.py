@@ -18,7 +18,9 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
 * Vercel: the team stays on the expected plan (``VERCEL_EXPECTED_PLAN``, default ``pro``:
   owner decision 2026-12-21) and its billed cost over the last 30 days stays within
   ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage).
-* Neon: every organization must stay on the free plan.
+* Neon: every organization must stay on the free plan, and no project may be on
+  the way to use more than ``NEON_FREE_CU_HOURS`` (100) before its period ends:
+  the database then stops until the next period (empire-platform, 2026-12).
 * Railway volumes: any volume over ``RAILWAY_VOLUME_MAX_PCT`` (default 80) percent full
   alerts, so a filling volume (awesome-atlas grows ~60 MB a day) is seen weeks ahead.
 
@@ -62,6 +64,8 @@ RAILWAY_PRICES = {
     "NETWORK_TX_GB": 0.05,  # GB of egress
     "DISK_USAGE_GB": 0.000003472222222,  # volume GB-minute ($0.15 / GB / month)
 }
+NEON_API = "https://console.neon.tech/api/v2"
+NEON_RATE_DAYS = 3  # a project's recent pace is measured over this many days
 RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
 HEARTBEAT_URL = "https://monitor.bookchaowalit.com/heartbeat/cloud-costs"
@@ -362,14 +366,78 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     }
 
 
-def check_neon(getter: SecretGetter, fetch: Fetcher) -> dict[str, Any]:
+def neon_used_before(day: datetime, period_start: str) -> dict[str, float]:
+    """CU-hours of each project in the result this check saved on ``day``, same period only."""
+    try:
+        saved = json.loads((STATE_DIR / f"{day:%Y-%m-%d}.json").read_text())
+        neon = next(p for p in saved["providers"] if p["provider"] == "neon")
+        return {
+            u["id"]: float(u["cu_hours"])
+            for u in neon.get("usage", [])
+            if u["period_start"] == period_start
+        }
+    except (OSError, ValueError, KeyError, StopIteration):
+        return {}
+
+
+def neon_usage(
+    read: Callable[[str], Any], org: dict[str, Any], now: datetime
+) -> list[dict[str, Any]]:
+    """Compute used by each project of one organization, projected to the period's end.
+
+    The projection takes the faster of two paces: the average since the period began, and
+    the last ``NEON_RATE_DAYS`` days, so a database that stops sleeping halfway through the
+    month is seen within days.
+    """
+    usage = []
+    for listed in read(f"/projects?org_id={org['id']}&limit=400").get("projects", []):
+        project = read(f"/projects/{listed['id']}")["project"]
+        start = datetime.fromisoformat(project["consumption_period_start"])
+        end = datetime.fromisoformat(project["consumption_period_end"])
+        used = float(project["compute_time_seconds"]) / 3600
+        elapsed = max((now - start) / timedelta(days=1), 1.0)
+        pace = used / elapsed
+        before = neon_used_before(
+            now - timedelta(days=NEON_RATE_DAYS), project["consumption_period_start"]
+        ).get(project["id"])
+        if before is not None:
+            pace = max(pace, (used - before) / NEON_RATE_DAYS)
+        left = max((end - now) / timedelta(days=1), 0.0)
+        usage.append(
+            {
+                "id": project["id"],
+                "project": project.get("name", project["id"]),
+                "period_start": project["consumption_period_start"],
+                "cu_hours": round(used, 2),
+                "projected_cu_hours": round(used + pace * left, 1),
+                "cu_hours_per_day": round(pace, 2),
+            }
+        )
+    return sorted(usage, key=lambda u: -u["projected_cu_hours"])
+
+
+def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str, Any]:
     token = _require(getter, "NEON_API_KEY")
-    orgs = fetch(
-        "https://console.neon.tech/api/v2/users/me/organizations", token=token
-    ).get("organizations", [])
+
+    def read(path: str) -> Any:
+        return fetch(NEON_API + path, token=token)
+
+    orgs = read("/users/me/organizations").get("organizations", [])
     plans = {o.get("name", "?"): o.get("plan") for o in orgs}
     problems = [f"{n} is on plan {p}" for n, p in plans.items() if p != "free"]
-    return {"provider": "neon", "plans": plans, "problems": problems}
+    limit = _budget("NEON_FREE_CU_HOURS", 100.0)
+    usage = []
+    for org in orgs:
+        if org.get("plan") == "free":  # a paid plan bills more hours, it does not stop
+            usage += neon_usage(read, org, now)
+    for u in usage:
+        if u["projected_cu_hours"] > limit and now.day > NEON_RATE_DAYS:
+            days = max(limit - u["cu_hours"], 0) / u["cu_hours_per_day"]
+            problems.append(
+                f"{u['project']} used {u['cu_hours']:.0f} of {limit:.0f} CU-hours and stops"
+                f" around {now + timedelta(days=days):%Y-%m-%d}"
+            )
+    return {"provider": "neon", "plans": plans, "usage": usage, "problems": problems}
 
 
 def run_checks(
@@ -383,7 +451,7 @@ def run_checks(
         ("railway", lambda: check_railway(getter, fetch, now)),
         ("cloudflare", lambda: check_cloudflare(getter, fetch, r2)),
         ("vercel", lambda: check_vercel(getter, fetch, now)),
-        ("neon", lambda: check_neon(getter, fetch)),
+        ("neon", lambda: check_neon(getter, fetch, now)),
         ("railway-volumes", lambda: check_railway_volumes(getter, fetch)),
     ]
     providers, failed = [], []
@@ -441,13 +509,20 @@ def main(argv: list[str] | None = None) -> int:
     result = run_checks()
     for p in result["providers"]:
         summary = {
-            k: v for k, v in p.items() if k not in ("provider", "problems", "projects")
+            k: v
+            for k, v in p.items()
+            if k not in ("provider", "problems", "projects", "usage")
         }
         print(f"{p['provider']:10} {json.dumps(summary, ensure_ascii=False)}")
         for proj in (p.get("projects") or [])[:10]:
             print(
                 f"{'':10} {proj['project']:32} ${proj['spent_usd']:.2f}"
                 f" (projected ${proj['projected_usd']:.2f})"
+            )
+        for u in (p.get("usage") or [])[:5]:
+            print(
+                f"{'':10} {u['project']:32} {u['cu_hours']:.1f} CU-hours"
+                f" (projected {u['projected_cu_hours']:.0f})"
             )
         for problem in p["problems"]:
             print(f"{'':10} PROBLEM {problem}")

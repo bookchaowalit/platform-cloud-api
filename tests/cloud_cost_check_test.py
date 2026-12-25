@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -43,6 +45,7 @@ def make_fetch(
     neon_plan: str = "free",
     railway_breakdown_error: bool = False,
     volume_used_mb: float = 3361,
+    neon_cu_hours: float = 20.0,
 ):
     def fetch(url: str, *, token: str, body: dict | None = None, jsonl: bool = False):
         assert token.startswith("token-")
@@ -128,8 +131,24 @@ def make_fetch(
             raise ccc.HttpError(404, "costs_not_found")
         if "vercel" in url:
             return {"billing": {"plan": vercel_plan}}
+        if url.endswith("/projects/quiet-sea-1"):
+            return {
+                "project": {
+                    "id": "quiet-sea-1",
+                    "name": "tasks",
+                    "compute_time_seconds": neon_cu_hours * 3600,
+                    "consumption_period_start": "2026-12-01T00:00:00Z",
+                    "consumption_period_end": "2027-01-01T00:00:00Z",
+                }
+            }
+        if "/projects?org_id=org-1" in url:
+            return {"projects": [{"id": "quiet-sea-1"}]}
         if "neon" in url:
-            return {"organizations": [{"name": "Chaowalit", "plan": neon_plan}]}
+            return {
+                "organizations": [
+                    {"id": "org-1", "name": "Chaowalit", "plan": neon_plan}
+                ]
+            }
         raise AssertionError(url)
 
     return fetch
@@ -187,6 +206,45 @@ class CloudCostCheckTest(unittest.TestCase):
     def test_paid_cloudflare_subscription_alerts(self):
         result = self.run_with(cf_price=5)
         self.assertIn("cloudflare:paid subscription: R2 Paid 5 USD", result["failed"])
+
+    def neon_on(self, day: int, cu_hours: float, before: float | None = None):
+        """The Neon result on a December day; ``before`` was used 3 days earlier."""
+        now = datetime(2026, 12, day, tzinfo=UTC)
+        with tempfile.TemporaryDirectory() as tmp:
+            if before is not None:
+                usage = {
+                    "id": "quiet-sea-1",
+                    "cu_hours": before,
+                    "period_start": "2026-12-01T00:00:00Z",
+                }
+                saved = {"providers": [{"provider": "neon", "usage": [usage]}]}
+                (Path(tmp) / f"2026-12-{day - 3:02}.json").write_text(json.dumps(saved))
+            with mock.patch.object(ccc, "STATE_DIR", Path(tmp)):
+                fetch = make_fetch(neon_cu_hours=cu_hours)
+                return ccc.check_neon(secrets, fetch, now)
+
+    def test_neon_project_within_the_free_hours_is_ok(self):
+        result = self.neon_on(16, 45.0)
+        self.assertEqual(result["problems"], [])
+        self.assertEqual(result["usage"][0]["projected_cu_hours"], 93.0)
+
+    def test_neon_project_that_will_run_out_alerts_with_the_day(self):
+        result = self.neon_on(16, 60.0)
+        self.assertEqual(
+            result["problems"],
+            ["tasks used 60 of 100 CU-hours and stops around 2026-12-26"],
+        )
+
+    def test_neon_database_that_stopped_sleeping_is_seen_within_days(self):
+        # 6 CU-hours a day is a 0.25 CU compute that never sleeps.
+        self.assertEqual(self.neon_on(16, 48.0)["problems"], [])
+        self.assertEqual(
+            self.neon_on(16, 48.0, before=30.0)["problems"],
+            ["tasks used 48 of 100 CU-hours and stops around 2026-12-24"],
+        )
+
+    def test_neon_first_days_of_a_month_do_not_alert(self):
+        self.assertEqual(self.neon_on(2, 9.0)["problems"], [])
 
     def test_vercel_and_neon_leaving_free_alert(self):
         result = self.run_with(
