@@ -195,7 +195,9 @@ class CloudCostCheckTest(unittest.TestCase):
         railway = result["providers"][0]
         # 15 USD after half the period projects to 30 USD.
         self.assertAlmostEqual(railway["projected_usd"], 30.0, places=1)
-        self.assertAlmostEqual(result["projected_month_usd"], 30.96, places=1)
+        self.assertAlmostEqual(
+            result["projected_month_usd"], 50.96, places=1
+        )  # + the Vercel seat
 
     def test_railway_projection_over_budget(self):
         result = self.run_with(railway_usage=20.0)
@@ -294,6 +296,43 @@ class CloudCostCheckTest(unittest.TestCase):
     def test_neon_first_days_of_a_month_do_not_alert(self):
         self.assertEqual(self.neon_on(2, 9.0)["problems"], [])
 
+    def test_a_reported_finding_is_not_a_failed_job(self):
+        def ends_with(failed: list[str], *argv: str, incomplete: bool = False) -> int:
+            result = {
+                "ok": not failed,
+                "incomplete": incomplete,
+                "failed": failed,
+                "providers": [],
+                "projected_month_usd": 1,
+                "checked_at": "2026-12-25T01:00:00+00:00",
+            }
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(ccc, "run_checks", return_value=result),
+                mock.patch.object(ccc, "post_heartbeat"),
+                mock.patch.object(ccc, "STATE_DIR", Path(tmp)),
+            ):
+                return ccc.main(list(argv))
+
+        self.assertEqual(ends_with([]), 0)
+        self.assertEqual(ends_with(["vercel:over budget"]), 0)
+        self.assertEqual(ends_with(["neon:lookup: warehouse used all"]), 0)
+        self.assertEqual(ends_with(["lookup:neon"], incomplete=True), 1)
+        self.assertEqual(ends_with(["vercel:over budget"], "--dry-run"), 1)
+
+    def test_a_run_that_could_not_read_something_is_incomplete(self):
+        def lost(**_: object) -> dict:
+            return {"status": "error"}
+
+        def broken(name: str) -> str | None:
+            return None if name == "VERCEL_TOKEN" else secrets(name)
+
+        self.assertFalse(self.run_with(vercel_charged="big")["incomplete"])
+        self.assertTrue(self.run_with(neon_broken=1)["incomplete"])
+        for getter, r2 in ((broken, r2_ok), (secrets, lost)):
+            result = ccc.run_checks(getter=getter, fetch=make_fetch(), now=NOW, r2=r2)
+            self.assertTrue(result["incomplete"])
+
     def test_vercel_and_neon_leaving_free_alert(self):
         result = self.run_with(
             vercel_plan="hobby", vercel_charged=True, neon_plan="launch"
@@ -313,6 +352,132 @@ class CloudCostCheckTest(unittest.TestCase):
         self.assertIn(
             "vercel:billed $50.00 in the last 30 days, over $25.00", result["failed"]
         )
+
+    @staticmethod
+    def vercel_days(costs: list[float]) -> list[dict]:
+        """One day of usage each from Dec 13, paid by the credit (billed 0)."""
+        return [
+            {
+                "ServiceName": "Build CPU Minutes",
+                "ChargeCategory": "Usage",
+                "BilledCost": 0,
+                "ListCost": cost,
+                "BillingPeriodStart": "2026-12-13T08:00:00.000Z",
+                "BillingPeriodEnd": "2027-01-13T08:00:00.000Z",
+                "ChargePeriodStart": f"2026-12-{13 + i}T08:00:00.000Z",
+                "ChargePeriodEnd": f"2026-12-{14 + i}T08:00:00.000Z",
+                "Tags": {"ProjectName": "site" if i % 2 else "shop"},
+            }
+            for i, cost in enumerate(costs)
+        ]
+
+    def vercel_with(self, charges: list[dict], day: int = 25) -> dict:
+        def fetch(url: str, **_: object):
+            return charges if "billing/charges" in url else {"billing": {"plan": "pro"}}
+
+        return ccc.check_vercel(secrets, fetch, datetime(2026, 12, day, 2, tzinfo=UTC))
+
+    def test_vercel_usage_under_the_credit_is_carried_to_the_end_of_the_period(self):
+        # 9 quiet days, then 3 at $4: $13 of $20 used, nothing billed yet, 19 days to go
+        result = self.vercel_with(self.vercel_days([1 / 9] * 9 + [4.0] * 3))
+        self.assertEqual(result["billed_usd"], 0)
+        self.assertEqual(result["forecast"]["usage_usd"], 13.0)
+        self.assertEqual(result["forecast"]["usage_per_day_usd"], 4.0)
+        self.assertEqual(result["forecast"]["projected_usage_usd"], 89.0)  # 13 + 19 x 4
+        self.assertEqual(
+            result["forecast"]["projected_bill_usd"], 89.0
+        )  # 20 seat + 69 over the credit
+        self.assertEqual(len(result["problems"]), 1)
+        self.assertIn(
+            "on the way to a bill of $89.00, over $25.00", result["problems"][0]
+        )
+
+    def test_vercel_idle_days_after_a_busy_start_bring_the_forecast_down(self):
+        # $4 a day on Dec 13-15, then nothing: no lines at all for the idle days
+        result = self.vercel_with(self.vercel_days([4.0] * 3))
+        self.assertEqual(result["forecast"]["usage_per_day_usd"], 0)
+        self.assertEqual(result["forecast"]["projected_bill_usd"], 20.0)
+        self.assertEqual(result["problems"], [])
+
+    def test_vercel_rate_counts_three_days_across_a_clock_change(self):
+        days = self.vercel_days([0.1] * 9 + [2.5] * 3)
+        for r in days[
+            :-1
+        ]:  # the last day is 25 hours long, so the days before start an hour earlier
+            for key in ("ChargePeriodStart", "ChargePeriodEnd"):
+                r[key] = r[key].replace("T08", "T07")
+        days[-1]["ChargePeriodStart"] = "2026-12-24T07:00:00.000Z"
+        self.assertEqual(self.vercel_with(days)["forecast"]["usage_per_day_usd"], 2.5)
+
+    def test_vercel_rate_is_of_whole_days_when_the_last_ones_are_idle(self):
+        # $4 on Dec 19, nothing on the 20th, $0.30 on the 21st, idle since: 9 whole days are seen
+        days = self.vercel_days([0.0] * 6 + [4.0, 0.0, 0.3])
+        result = self.vercel_with([days[6], days[8]])
+        self.assertEqual(result["forecast"]["usage_per_day_usd"], 1.43)
+        self.assertEqual(result["forecast"]["projected_bill_usd"], 35.83)
+
+    def test_vercel_a_period_that_ended_gives_no_forecast(self):
+        old = [
+            {**r, "BillingPeriodEnd": "2026-12-20T08:00:00.000Z"}
+            for r in self.vercel_days([9.0] * 6)
+        ]
+        result = self.vercel_with(old)
+        self.assertIsNone(result["forecast"])
+        self.assertEqual(result["projected_usd"], 20.0)
+        self.assertEqual(result["problems"], [])
+
+    def test_vercel_reads_the_whole_period_but_bills_30_days(self):
+        seen = []
+
+        def fetch(url: str, **_: object):
+            seen.append(url)
+            old = {"BilledCost": 40.0, "ChargePeriodStart": "2026-12-13T08:00:00.000Z"}
+            new = {"BilledCost": 1.0, "ChargePeriodStart": "2027-01-10T08:00:00.000Z"}
+            return [old, new] if "charges" in url else {"billing": {"plan": "pro"}}
+
+        now = datetime(2027, 1, 13, 1, tzinfo=UTC)
+        self.assertEqual(ccc.check_vercel(secrets, fetch, now)["billed_usd"], 1.0)
+        self.assertIn("from=2026-12-11T", seen[-1])
+
+    def test_vercel_forecast_is_part_of_the_monthly_total(self):
+        without = self.run_with(vercel_charged="empty")["projected_month_usd"]
+        with mock.patch.object(
+            ccc,
+            "vercel_forecast",
+            return_value={
+                "usage_usd": 1,
+                "usage_per_day_usd": 1,
+                "projected_usage_usd": 30.0,
+                "top_projects": [],
+            },
+        ):
+            total = self.run_with(vercel_charged=True)["projected_month_usd"]
+        self.assertAlmostEqual(total - without, 10.0)  # 30 instead of the seat
+
+    def test_vercel_more_seats_raise_the_projected_bill(self):
+        with mock.patch.dict(os.environ, {"VERCEL_PLAN_USD": "40"}):
+            result = self.vercel_with(self.vercel_days([1.0] * 12))
+        self.assertEqual(result["projected_usd"], 51.0)  # 40 + 31 of usage - 20 credit
+
+    def test_vercel_usage_inside_the_credit_does_not_alert(self):
+        result = self.vercel_with(self.vercel_days([0.6] * 12))
+        self.assertEqual(result["forecast"]["projected_bill_usd"], 20.0)
+        self.assertEqual(result["problems"], [])
+
+    def test_vercel_first_days_and_an_older_period_give_no_forecast(self):
+        self.assertIsNone(
+            self.vercel_with(self.vercel_days([9.0, 9.0]), day=15)["forecast"]
+        )
+        old = [
+            {
+                **r,
+                "BillingPeriodStart": "2026-11-13T08:00:00.000Z",
+                "BillingPeriodEnd": "2026-12-13T08:00:00.000Z",
+            }
+            for r in self.vercel_days([50.0])
+        ]
+        result = self.vercel_with(old + self.vercel_days([0.5] * 4))
+        self.assertEqual(result["forecast"]["usage_usd"], 2.0)
 
     def test_vercel_empty_charges_body_is_not_a_charge(self):
         result = self.run_with(vercel_charged="empty")

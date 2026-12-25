@@ -17,7 +17,9 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
 * Vercel: the team stays on the expected plan (``VERCEL_EXPECTED_PLAN``, default ``pro``:
   owner decision 2026-12-21) and its billed cost over the last 30 days stays within
-  ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage).
+  ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage). The usage the plan's
+  credit pays for (``VERCEL_CREDIT_USD``, default 20) is not billed, so it is read at list price
+  and carried on to the end of the period: a bill over budget is seen before the credit is gone.
 * Neon: every organization must stay on the free plan, and no project may be on
   the way to use more than ``NEON_FREE_CU_HOURS`` (100) before its period ends:
   the database then stops until the next period (empire-platform, 2026-12).
@@ -68,6 +70,10 @@ NEON_API = "https://console.neon.tech/api/v2"
 NEON_RATE_DAYS = 3  # a project's recent pace is measured over this many days
 RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
+VERCEL_PLAN_USD = 20.0  # one Pro seat, as billed (more seats: set VERCEL_PLAN_USD); the plan's credit covers the first $20 of usage (vercel.com/docs/plans/pro-plan)
+VERCEL_RATE_DAYS = 3
+VERCEL_CHARGE_LAG = timedelta(days=2)
+VERCEL_TOP_PROJECTS = 5
 HEARTBEAT_URL = "https://monitor.bookchaowalit.com/heartbeat/cloud-costs"
 HEARTBEAT_SECRET_PATH = "/monitoring"
 STATE_DIR = Path(
@@ -323,8 +329,63 @@ def check_cloudflare(
         "subscriptions": len(subs),
         "paid_subscriptions": paid,
         "r2_estimate_usd": estimate,
+        "incomplete": estimate is None,
         "budget_usd": budget,
         "problems": problems,
+    }
+
+
+def vercel_forecast(
+    lines: list[dict[str, Any]], now: datetime
+) -> dict[str, Any] | None:
+    """Usage of the running billing period at list price, carried on to its end at the rate of its
+    last ``VERCEL_RATE_DAYS`` days. None in the first days of a period: one busy day says little."""
+    usage = [
+        r
+        for r in lines
+        if r.get("ChargeCategory") == "Usage" and r.get("BillingPeriodStart")
+    ]
+    if not usage:
+        return None
+
+    def when(record: dict[str, Any], key: str) -> datetime:
+        return datetime.fromisoformat(str(record[key]))
+
+    start = max(when(r, "BillingPeriodStart") for r in usage)
+    usage = [r for r in usage if when(r, "BillingPeriodStart") == start]
+    end = max(when(r, "BillingPeriodEnd") for r in usage)
+    if end <= now:  # the running period has no usage yet
+        return None
+
+    def day_of(moment: datetime) -> int:
+        # rounded: Vercel's days follow Pacific time, so a clock change moves them by an hour
+        return round((moment - start) / timedelta(days=1))
+
+    per_day: dict[int, float] = {}
+    projects: dict[str, float] = {}
+    for r in usage:
+        cost = float(r.get("ListCost") or 0)
+        day = day_of(when(r, "ChargePeriodStart"))
+        per_day[day] = per_day.get(day, 0.0) + cost
+        name = (r.get("Tags") or {}).get("ProjectName") or "-"
+        projects[name] = projects.get(name, 0.0) + cost
+    # Whole days seen. The charges lag by about a day; but a day without usage has no line at all, so
+    # an old last line means idle days, not a longer lag.
+    seen = max(max(per_day) + 1, (now - VERCEL_CHARGE_LAG - start).days)
+    if seen < VERCEL_RATE_DAYS:
+        return None
+    rate = (
+        sum(per_day.get(d, 0.0) for d in range(seen - VERCEL_RATE_DAYS, seen))
+        / VERCEL_RATE_DAYS
+    )
+    used = sum(per_day.values())
+    top = sorted(projects.items(), key=lambda x: -x[1])[:VERCEL_TOP_PROJECTS]
+    return {
+        "usage_usd": round(used, 2),
+        "usage_per_day_usd": round(rate, 2),
+        "projected_usage_usd": round(used + rate * max(day_of(end) - seen, 0), 2),
+        "period_end": end.isoformat(),
+        "top_projects": [{"project": n, "usage_usd": round(c, 2)} for n, c in top],
     }
 
 
@@ -332,7 +393,9 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     token = _require(getter, "VERCEL_TOKEN")
     team = fetch(f"https://api.vercel.com/v2/teams/{VERCEL_TEAM_ID}", token=token)
     plan = (team.get("billing") or {}).get("plan")
-    since = (now - timedelta(days=30)).strftime("%Y-%m-%dT00:00:00.000Z")
+    month_ago = f"{now - timedelta(days=30):%Y-%m-%dT00:00:00.000Z}"
+    # a billing period has up to 31 days, and the forecast needs all of it
+    since = (now - timedelta(days=33)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
     try:
         # JSONL: one record per charge line; no records means nothing billed.
@@ -348,19 +411,45 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
             raise
         lines = []
     charged = bool(lines)
-    billed = round(sum(float(r.get("BilledCost") or 0) for r in lines), 2)
+    billed = round(
+        sum(
+            float(r.get("BilledCost") or 0)
+            for r in lines
+            if str(r.get("ChargePeriodStart") or month_ago) >= month_ago
+        ),
+        2,
+    )
     expected = os.environ.get("VERCEL_EXPECTED_PLAN", "pro").strip().lower() or "pro"
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
+    plan_usd = _budget("VERCEL_PLAN_USD", VERCEL_PLAN_USD)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
     if billed > budget:
         problems.append(f"billed ${billed:.2f} in the last 30 days, over ${budget:.2f}")
+    forecast = vercel_forecast(lines, now)
+    if forecast:
+        over = max(
+            forecast["projected_usage_usd"] - _budget("VERCEL_CREDIT_USD", 20.0), 0.0
+        )
+        forecast["projected_bill_usd"] = round(plan_usd + over, 2)
+        if forecast["projected_bill_usd"] > budget:
+            top = ", ".join(p["project"] for p in forecast["top_projects"][:3])
+            problems.append(
+                f"usage ${forecast['usage_usd']:.2f} so far, ${forecast['usage_per_day_usd']:.2f} a day: "
+                f"on the way to a bill of ${forecast['projected_bill_usd']:.2f}, over ${budget:.2f} (most: {top})"
+            )
     return {
         "provider": "vercel",
         "plan": plan,
         "charged": charged,
         "billed_usd": billed,
+        "forecast": forecast,
+        "projected_usd": forecast["projected_bill_usd"]
+        if forecast
+        else plan_usd
+        if plan == "pro"
+        else 0.0,
         "budget_usd": budget,
         "problems": problems,
     }
@@ -436,11 +525,13 @@ def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str,
     problems = [f"{n} is on plan {p}" for n, p in plans.items() if p != "free"]
     limit = _budget("NEON_FREE_CU_HOURS", 100.0)
     usage = []
+    incomplete = False
     for org in orgs:
         if org.get("plan") == "free":  # a paid plan bills more hours, it does not stop
             read_ok, unread = neon_usage(read, org, now)
             usage += read_ok
             problems += unread
+            incomplete = incomplete or bool(unread)
     for u in usage:
         if u["cu_hours"] >= limit:
             problems.append(
@@ -456,7 +547,13 @@ def check_neon(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[str,
         {k: round(v, 2) if isinstance(v, float) else v for k, v in u.items()}
         for u in usage
     ]
-    return {"provider": "neon", "plans": plans, "usage": shown, "problems": problems}
+    return {
+        "provider": "neon",
+        "plans": plans,
+        "usage": shown,
+        "incomplete": incomplete,
+        "problems": problems,
+    }
 
 
 def run_checks(
@@ -490,6 +587,7 @@ def run_checks(
         "schema_version": SCHEMA,
         "checked_at": now.isoformat(),
         "ok": not failed,
+        "incomplete": any("error" in p or p.get("incomplete") for p in providers),
         "failed": failed,
         "projected_month_usd": round(monthly, 2),
         "providers": providers,
@@ -557,6 +655,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"heartbeat NOT recorded: {str(exc)[:200]}", file=sys.stderr)
             return 1
+        # A budget finding is in the heartbeat, which alerts the owner. The job itself worked: a failed
+        # unit would only make the auto-repair start an AI session on it every day.
+        # What could not be read is still a failure.
+        return 1 if result["incomplete"] else 0
     return 0 if result["ok"] else 1
 
 
