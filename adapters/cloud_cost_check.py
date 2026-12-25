@@ -72,7 +72,10 @@ RAILWAY_PROJECT_MIN_USD = 0.01  # smaller projects are summed, not listed
 VERCEL_TEAM_ID = "team_APNFvAx5YstCawatQ1MBneND"
 VERCEL_SEAT_USD = 20.0  # one Pro seat; the plan's credit covers the first $20 of usage (vercel.com/docs/plans/pro-plan)
 VERCEL_RATE_DAYS = 3
+VERCEL_CHARGE_LAG = timedelta(days=2)
 VERCEL_TOP_PROJECTS = 5
+# in a finding: something could not be read, so the run is not complete
+UNREAD = ("lookup:", "could not be read", "estimate unavailable")
 HEARTBEAT_URL = "https://monitor.bookchaowalit.com/heartbeat/cloud-costs"
 HEARTBEAT_SECRET_PATH = "/monitoring"
 STATE_DIR = Path(
@@ -333,7 +336,9 @@ def check_cloudflare(
     }
 
 
-def vercel_forecast(lines: list[dict[str, Any]]) -> dict[str, Any] | None:
+def vercel_forecast(
+    lines: list[dict[str, Any]], now: datetime
+) -> dict[str, Any] | None:
     """Usage of the newest billing period at list price, carried on to its end at the rate of its
     last ``VERCEL_RATE_DAYS`` days. None in the first days of a period: one busy day says little."""
     usage = [
@@ -350,16 +355,17 @@ def vercel_forecast(lines: list[dict[str, Any]]) -> dict[str, Any] | None:
     start = max(when(r, "BillingPeriodStart") for r in usage)
     usage = [r for r in usage if when(r, "BillingPeriodStart") == start]
     end = max(when(r, "BillingPeriodEnd") for r in usage)
-    seen_to = max(
-        when(r, "ChargePeriodEnd") for r in usage
-    )  # the charges lag, so not "now"
+    # The charges lag by about a day, so not "now"; but a day without usage has no line at all, so an
+    # old last line means idle days, not a longer lag.
+    seen_to = max(*(when(r, "ChargePeriodEnd") for r in usage), now - VERCEL_CHARGE_LAG)
     if seen_to - start < timedelta(days=VERCEL_RATE_DAYS):
         return None
 
     def total(records: list[dict[str, Any]]) -> float:
         return sum(float(r.get("ListCost") or 0) for r in records)
 
-    recent = seen_to - timedelta(days=VERCEL_RATE_DAYS)
+    # Vercel's days follow Pacific time: across a clock change three of them are 71 or 73 hours.
+    recent = seen_to - timedelta(days=VERCEL_RATE_DAYS, hours=2)
     rate = (
         total([r for r in usage if when(r, "ChargePeriodStart") >= recent])
         / VERCEL_RATE_DAYS
@@ -409,7 +415,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         problems.append(f"plan is {plan}, not {expected}")
     if billed > budget:
         problems.append(f"billed ${billed:.2f} in the last 30 days, over ${budget:.2f}")
-    forecast = vercel_forecast(lines)
+    forecast = vercel_forecast(lines, now)
     if forecast:
         over = max(
             forecast["projected_usage_usd"] - _budget("VERCEL_CREDIT_USD", 20.0), 0.0
@@ -427,6 +433,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         "charged": charged,
         "billed_usd": billed,
         "forecast": forecast,
+        "projected_usd": forecast["projected_bill_usd"] if forecast else None,
         "budget_usd": budget,
         "problems": problems,
     }
@@ -625,7 +632,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         # A budget finding is in the heartbeat, which alerts the owner. The job itself worked: a failed
         # unit would only make the auto-repair start an AI session on it every day.
-        return 1 if any(f.startswith("lookup:") for f in result["failed"]) else 0
+        # What could not be read is still a failure.
+        return 1 if any(u in f for f in result["failed"] for u in UNREAD) else 0
     return 0 if result["ok"] else 1
 
 
