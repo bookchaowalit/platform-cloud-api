@@ -426,7 +426,9 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
             token=token,
             jsonl=True,
         )
-        lines = [r for r in records if isinstance(r, dict)]
+        lines = list(records)
+        if not all(isinstance(r, dict) for r in lines):
+            raise ValueError("Vercel charge line that is not an object")
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise

@@ -164,6 +164,14 @@ def make_fetch(
 
 
 class CloudCostCheckTest(unittest.TestCase):
+    def setUp(self):
+        # The machine's own plan settings must not change these results.
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("VERCEL_EXPECTED_PLAN", "VERCEL_PLAN"):
+            os.environ.pop(name, None)
+
     def run_with(self, **kw):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("RAILWAY_BUDGET_USD", None)
@@ -428,6 +436,12 @@ class CloudCostCheckTest(unittest.TestCase):
                 r2_ok,
             )
         self.assertEqual(result["failed"], [])
+
+    def test_vercel_charge_line_that_is_not_an_object_fails_the_lookup(self):
+        for row in (None, [{"BilledCost": 30}], 5):
+            with self.subTest(row=row):
+                result = self.run_with(vercel_charged=[row])
+                self.assertIn("lookup:vercel", result["failed"])
 
     def test_vercel_pro_within_budget_is_ok(self):
         result = self.run_with(vercel_charged=True)
