@@ -142,9 +142,11 @@ def _require(getter: SecretGetter, name: str) -> str:
 
 def _budget(name: str, default: float) -> float:
     try:
-        return float(os.environ.get(name, default))
+        value = float(os.environ.get(name, default))
     except ValueError:
         return default
+    # "nan" and "inf" parse as numbers but would switch the comparison off without a word.
+    return value if math.isfinite(value) else default
 
 
 def railway_projects(
@@ -452,10 +454,16 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
     # Unrounded and exact: a fraction of a cent over is still over.
-    if math.isfinite(budget) and total > Decimal(str(budget)):
+    limit = Decimal(str(budget))
+    if total > limit:
         # Two decimals, or every digit when two would hide the overrun.
-        shown = f"{total:.2f}" if billed > budget else f"{total:f}"
-        problems.append(f"billed ${shown} in the last 30 days, over ${budget:.2f}")
+        over_limit = f"{limit:.2f}"
+        if Decimal(over_limit) != limit:
+            over_limit = f"{limit:f}"
+        shown = f"{total:.2f}"
+        if Decimal(shown) <= limit or Decimal(over_limit) != Decimal(f"{limit:.2f}"):
+            shown = f"{total:f}"
+        problems.append(f"billed ${shown} in the last 30 days, over ${over_limit}")
     forecast = vercel_forecast(lines, now)
     if forecast:
         over = max(

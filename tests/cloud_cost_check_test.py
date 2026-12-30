@@ -348,7 +348,12 @@ class CloudCostCheckTest(unittest.TestCase):
 
     def test_vercel_plan_can_be_pinned_back_to_hobby(self):
         with mock.patch.dict(
-            os.environ, {"VERCEL_PLAN": "hobby", "VERCEL_BUDGET_USD": "0"}
+            os.environ,
+            {
+                "VERCEL_EXPECTED_PLAN": "",
+                "VERCEL_PLAN": "hobby",
+                "VERCEL_BUDGET_USD": "0",
+            },
         ):
             result = ccc.run_checks(
                 secrets, make_fetch(vercel_charged=True), NOW, r2_ok
@@ -356,6 +361,11 @@ class CloudCostCheckTest(unittest.TestCase):
         joined = " ".join(result["failed"])
         self.assertIn("vercel:plan is pro, not hobby", joined)
         self.assertIn("vercel:billed $21.00", joined)
+
+    def test_a_budget_that_is_no_real_number_falls_back_to_the_default(self):
+        for bad in ("nan", "inf", "-inf", "x"):
+            with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": bad}):
+                self.assertEqual(ccc._budget("VERCEL_BUDGET_USD", 25.0), 25.0, bad)
 
     def test_vercel_charge_without_readable_amount_fails_the_lookup(self):
         for bad in (
@@ -395,6 +405,16 @@ class CloudCostCheckTest(unittest.TestCase):
             )
         self.assertIn(
             "vercel:billed $0.00001 in the last 30 days, over $0.00",
+            result["failed"],
+        )
+
+    def test_vercel_budget_with_a_fraction_of_a_cent_is_shown_in_full(self):
+        with mock.patch.dict(os.environ, {"VERCEL_BUDGET_USD": "0.006"}):
+            result = ccc.run_checks(
+                secrets, make_fetch(vercel_charged=[{"BilledCost": 0.007}]), NOW, r2_ok
+            )
+        self.assertIn(
+            "vercel:billed $0.007 in the last 30 days, over $0.006",
             result["failed"],
         )
 
