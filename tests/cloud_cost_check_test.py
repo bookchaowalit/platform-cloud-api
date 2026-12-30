@@ -369,6 +369,7 @@ class CloudCostCheckTest(unittest.TestCase):
 
     def test_vercel_charge_without_readable_amount_fails_the_lookup(self):
         for bad in (
+            {},
             {"ServiceName": "Pro"},
             {"BilledCost": None},
             {"BilledCost": ""},
