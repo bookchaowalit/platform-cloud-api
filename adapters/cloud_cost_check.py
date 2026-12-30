@@ -16,7 +16,8 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
 * Cloudflare: paid subscriptions (any price above 0 alerts) and the R2 storage
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
 * Vercel: the team stays on the expected plan (``VERCEL_EXPECTED_PLAN``, default ``pro``:
-  owner decision 2026-12-21) and its billed cost over the last 30 days stays within
+  owner decision 2026-12-21; ``VERCEL_PLAN`` is read when it is not set)
+  and its billed cost over the last 30 days stays within
   ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage). The usage the plan's
   credit pays for (``VERCEL_CREDIT_USD``, default 20) is not billed, so it is read at list price
   and carried on to the end of the period: a bill over budget is seen before the credit is gone.
@@ -37,13 +38,16 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import os
 import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -138,9 +142,11 @@ def _require(getter: SecretGetter, name: str) -> str:
 
 def _budget(name: str, default: float) -> float:
     try:
-        return float(os.environ.get(name, default))
+        value = float(os.environ.get(name, default))
     except ValueError:
         return default
+    # "nan" and "inf" parse as numbers but would switch the comparison off without a word.
+    return value if math.isfinite(value) else default
 
 
 def railway_projects(
@@ -335,6 +341,21 @@ def check_cloudflare(
     }
 
 
+def _billed_cost(record: dict[str, Any]) -> Decimal:
+    """BilledCost of one charge line; a missing or unreadable amount raises.
+
+    Decimal from the amount's text, so cents add up exactly (0.1 + 0.2 == 0.3).
+    """
+    raw = record.get("BilledCost")
+    amount = Decimal("NaN")
+    if isinstance(raw, (int, float, str)) and not isinstance(raw, bool):
+        with contextlib.suppress(InvalidOperation):
+            amount = Decimal(str(raw).strip())
+    if not amount.is_finite():
+        raise ValueError(f"Vercel charge line without a readable BilledCost: {raw!r}")
+    return amount
+
+
 def vercel_forecast(
     lines: list[dict[str, Any]], now: datetime
 ) -> dict[str, Any] | None:
@@ -405,28 +426,46 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
             token=token,
             jsonl=True,
         )
-        lines = [r for r in records if isinstance(r, dict) and r]
+        lines = list(records)
+        if not all(isinstance(r, dict) for r in lines):
+            raise ValueError("Vercel charge line that is not an object")
     except HttpError as exc:
         if exc.status != 404:  # 404 costs_not_found: nothing billed
             raise
         lines = []
     charged = bool(lines)
-    billed = round(
-        sum(
-            float(r.get("BilledCost") or 0)
+    # FOCUS records: BilledCost is what the invoice charges. A charge line
+    # without a readable amount raises, so the lookup fails loudly.
+    total = sum(
+        (
+            _billed_cost(r)
             for r in lines
             if str(r.get("ChargePeriodStart") or month_ago) >= month_ago
         ),
-        2,
+        Decimal(0),
     )
-    expected = os.environ.get("VERCEL_EXPECTED_PLAN", "pro").strip().lower() or "pro"
+    billed = float(round(total, 2))
+    expected = (
+        os.environ.get("VERCEL_EXPECTED_PLAN", "").strip()
+        or os.environ.get("VERCEL_PLAN", "").strip()
+        or "pro"
+    ).lower()
     budget = _budget("VERCEL_BUDGET_USD", 25.0)
     plan_usd = _budget("VERCEL_PLAN_USD", VERCEL_PLAN_USD)
     problems = []
     if plan != expected:
         problems.append(f"plan is {plan}, not {expected}")
-    if billed > budget:
-        problems.append(f"billed ${billed:.2f} in the last 30 days, over ${budget:.2f}")
+    # Unrounded and exact: a fraction of a cent over is still over.
+    limit = Decimal(str(budget))
+    if total > limit:
+        # Two decimals, or every digit when two would hide the overrun.
+        over_limit = f"{limit:.2f}"
+        if Decimal(over_limit) != limit:
+            over_limit = f"{limit:f}"
+        shown = f"{total:.2f}"
+        if Decimal(shown) <= limit or Decimal(over_limit) != Decimal(f"{limit:.2f}"):
+            shown = f"{total:f}"
+        problems.append(f"billed ${shown} in the last 30 days, over ${over_limit}")
     forecast = vercel_forecast(lines, now)
     if forecast:
         over = max(
@@ -444,6 +483,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         "plan": plan,
         "charged": charged,
         "billed_usd": billed,
+        "billed_30d_usd": billed,
         "forecast": forecast,
         "projected_usd": forecast["projected_bill_usd"]
         if forecast
