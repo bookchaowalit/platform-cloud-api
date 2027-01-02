@@ -438,7 +438,8 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     team = fetch(f"https://api.vercel.com/v2/teams/{VERCEL_TEAM_ID}", token=token)
     plan = (team.get("billing") or {}).get("plan")
     # a billing period has up to 31 days, and the forecast needs all of it
-    since = (now - timedelta(days=33)).strftime("%Y-%m-%dT00:00:00.000Z")
+    # a whole period of 31 days, until four days after its close (see _just_closed)
+    since = (now - timedelta(days=36)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
     try:
         # JSONL: one record per charge line; no records means nothing billed.
@@ -485,8 +486,9 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         problems.append(f"billed ${shown} in this billing period, over ${over_limit}")
     closed = sum((c for r, c in amounts if _just_closed(r, now)), Decimal(0))
     if closed > limit:
+        shown = f"{closed:.2f}" if Decimal(f"{closed:.2f}") > limit else f"{closed:f}"
         problems.append(
-            f"the period that just closed was billed ${closed:.2f}, over ${limit:.2f}"
+            f"the period that just closed was billed ${shown}, over ${limit:.2f}"
         )
     forecast = vercel_forecast(lines, now)
     if forecast:

@@ -541,7 +541,7 @@ class CloudCostCheckTest(unittest.TestCase):
 
         now = datetime(2027, 1, 13, 1, tzinfo=UTC)
         self.assertEqual(ccc.check_vercel(secrets, fetch, now)["billed_usd"], 1.0)
-        self.assertIn("from=2026-12-11T", seen[-1])
+        self.assertIn("from=2026-12-08T", seen[-1])
 
     def test_vercel_a_closed_bill_is_not_counted_again_in_the_next_period(self):
         def line(cost: float, start: str, end: str) -> dict:
