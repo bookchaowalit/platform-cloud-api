@@ -370,6 +370,14 @@ def _in_running_period(record: dict[str, Any], now: datetime) -> bool:
     )
 
 
+def _shown(total: Decimal, limit: Decimal) -> tuple[str, str]:
+    """Both amounts with two decimals, or every digit when two would hide the overrun."""
+    over = f"{limit:.2f}" if Decimal(f"{limit:.2f}") == limit else f"{limit:f}"
+    short = f"{total:.2f}"
+    exact = Decimal(short) <= limit or Decimal(over) != Decimal(f"{limit:.2f}")
+    return f"{total:f}" if exact else short, over
+
+
 def _just_closed(record: dict[str, Any], now: datetime) -> bool:
     """A charge of the period that closed in the last days: its last charges come after the close."""
     end = record.get("BillingPeriodEnd")
@@ -476,19 +484,13 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     # Unrounded and exact: a fraction of a cent over is still over.
     limit = Decimal(str(budget))
     if total > limit:
-        # Two decimals, or every digit when two would hide the overrun.
-        over_limit = f"{limit:.2f}"
-        if Decimal(over_limit) != limit:
-            over_limit = f"{limit:f}"
-        shown = f"{total:.2f}"
-        if Decimal(shown) <= limit or Decimal(over_limit) != Decimal(f"{limit:.2f}"):
-            shown = f"{total:f}"
+        shown, over_limit = _shown(total, limit)
         problems.append(f"billed ${shown} in this billing period, over ${over_limit}")
     closed = sum((c for r, c in amounts if _just_closed(r, now)), Decimal(0))
     if closed > limit:
-        shown = f"{closed:.2f}" if Decimal(f"{closed:.2f}") > limit else f"{closed:f}"
+        shown, over_limit = _shown(closed, limit)
         problems.append(
-            f"the period that just closed was billed ${shown}, over ${limit:.2f}"
+            f"the period that just closed was billed ${shown}, over ${over_limit}"
         )
     forecast = vercel_forecast(lines, now)
     if forecast:
