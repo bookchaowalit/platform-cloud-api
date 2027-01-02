@@ -116,3 +116,15 @@ systemctl --user daemon-reload && systemctl --user enable --now cloud-cost-check
 When it alerts: open the provider dashboard named in `failed`. For Railway,
 `projected` means the current pace would pass the budget by the end of the
 period; look at the project usage page for the service that grew.
+
+## Vercel missed builds report
+
+Production builds on Vercel are paused through 2027-01-13. To see which projects have fallen behind, run
+`SECRETS_PROVIDER=infisical INFISICAL_CLI_ENABLED=1 python3 adapters/vercel_missed_builds.py`. For each
+project of the team it prints the date of the latest commit on the production branch and the date of the
+last READY production deployment (both UTC), with the `stale` projects, whose commit is newer, first. A
+date that is missing or cannot be read shows as `unavailable` and makes the project `unknown`, not
+`stale`; so does a newer deployment that was built from another commit. Only projects linked to
+github.com can be compared, and a commit counts even if Vercel would have skipped its build. The report
+sends only GET requests to Vercel and GitHub: it never starts a build or a deployment, so the pause stays
+in place.

@@ -49,6 +49,7 @@ module = [
     "cloudflare_r2_usage", "decision_store", "free_quota", "github_actions_usage", "paas_action",
     "paas_execute", "paas_health", "paas_inventory", "platform_output", "recurring_step",
     "render_preflight", "secret_resolver", "task_store", "vercel_billing",
+    "vercel_missed_builds",
 ]
 check_untyped_defs = true
 disallow_any_generics = true
