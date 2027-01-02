@@ -561,7 +561,14 @@ class CloudCostCheckTest(unittest.TestCase):
 
             return ccc.check_vercel(secrets, fetch, now)
 
-        after = check(datetime(2027, 1, 14, 2, tzinfo=UTC))
+        # its last charges come a day or two late, so for four days an overrun of it is still told
+        late = check(datetime(2027, 1, 14, 2, tzinfo=UTC))
+        self.assertEqual(late["billed_usd"], 20.0)
+        self.assertEqual(
+            late["problems"],
+            ["the period that just closed was billed $34.71, over $20.00"],
+        )
+        after = check(datetime(2027, 1, 18, 2, tzinfo=UTC))
         self.assertEqual((after["billed_usd"], after["problems"]), (20.0, []))
         self.assertEqual(after["billed_30d_usd"], 54.71)
         old["BillingPeriodEnd"] = "2027-02-13T08:00:00.000Z"

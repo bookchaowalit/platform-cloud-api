@@ -370,6 +370,15 @@ def _in_running_period(record: dict[str, Any], now: datetime) -> bool:
     )
 
 
+def _just_closed(record: dict[str, Any], now: datetime) -> bool:
+    """A charge of the period that closed in the last days: its last charges come after the close."""
+    end = record.get("BillingPeriodEnd")
+    return (
+        bool(end)
+        and now - 2 * VERCEL_CHARGE_LAG < datetime.fromisoformat(str(end)) <= now
+    )
+
+
 def vercel_forecast(
     lines: list[dict[str, Any]], now: datetime
 ) -> dict[str, Any] | None:
@@ -474,6 +483,11 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         if Decimal(shown) <= limit or Decimal(over_limit) != Decimal(f"{limit:.2f}"):
             shown = f"{total:f}"
         problems.append(f"billed ${shown} in this billing period, over ${over_limit}")
+    closed = sum((c for r, c in amounts if _just_closed(r, now)), Decimal(0))
+    if closed > limit:
+        problems.append(
+            f"the period that just closed was billed ${closed:.2f}, over ${limit:.2f}"
+        )
     forecast = vercel_forecast(lines, now)
     if forecast:
         over = max(
