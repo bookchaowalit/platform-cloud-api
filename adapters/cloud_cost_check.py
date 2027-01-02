@@ -17,8 +17,8 @@ workstation's Infisical login with ``SECRETS_PROVIDER=infisical``):
   estimate from ``cloudflare_r2_usage`` against ``R2_BUDGET_USD``.
 * Vercel: the team stays on the expected plan (``VERCEL_EXPECTED_PLAN``, default ``pro``:
   owner decision 2026-12-21; ``VERCEL_PLAN`` is read when it is not set)
-  and its billed cost over the last 30 days stays within
-  ``VERCEL_BUDGET_USD`` (default 25: the Pro seat plus a little usage). The usage the plan's
+  and its billed cost in the running billing period stays within
+  ``VERCEL_BUDGET_USD`` (default 20, the Pro seat alone: owner decision 2027-01-01). The usage the plan's
   credit pays for (``VERCEL_CREDIT_USD``, default 20) is not billed, so it is read at list price
   and carried on to the end of the period: a bill over budget is seen before the credit is gone.
 * Neon: every organization must stay on the free plan, and no project may be on
@@ -356,6 +356,20 @@ def _billed_cost(record: dict[str, Any]) -> Decimal:
     return amount
 
 
+def _in_last_30_days(record: dict[str, Any], now: datetime) -> bool:
+    at = record.get("ChargePeriodStart")
+    return not at or str(at) >= f"{now - timedelta(days=30):%Y-%m-%dT00:00:00.000Z}"
+
+
+def _in_running_period(record: dict[str, Any], now: datetime) -> bool:
+    """Whether a charge belongs to the billing period that runs now: a closed bill is not counted
+    again in the next period. A line that names no period counts for 30 days."""
+    end = record.get("BillingPeriodEnd")
+    return (
+        datetime.fromisoformat(str(end)) > now if end else _in_last_30_days(record, now)
+    )
+
+
 def vercel_forecast(
     lines: list[dict[str, Any]], now: datetime
 ) -> dict[str, Any] | None:
@@ -414,7 +428,6 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     token = _require(getter, "VERCEL_TOKEN")
     team = fetch(f"https://api.vercel.com/v2/teams/{VERCEL_TEAM_ID}", token=token)
     plan = (team.get("billing") or {}).get("plan")
-    month_ago = f"{now - timedelta(days=30):%Y-%m-%dT00:00:00.000Z}"
     # a billing period has up to 31 days, and the forecast needs all of it
     since = (now - timedelta(days=33)).strftime("%Y-%m-%dT00:00:00.000Z")
     until = now.strftime("%Y-%m-%dT00:00:00.000Z")
@@ -436,21 +449,16 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
     charged = bool(lines)
     # FOCUS records: BilledCost is what the invoice charges. A charge line
     # without a readable amount raises, so the lookup fails loudly.
-    total = sum(
-        (
-            _billed_cost(r)
-            for r in lines
-            if str(r.get("ChargePeriodStart") or month_ago) >= month_ago
-        ),
-        Decimal(0),
-    )
+    amounts = [(r, _billed_cost(r)) for r in lines]
+    total = sum((c for r, c in amounts if _in_running_period(r, now)), Decimal(0))
+    last_30_days = sum((c for r, c in amounts if _in_last_30_days(r, now)), Decimal(0))
     billed = float(round(total, 2))
     expected = (
         os.environ.get("VERCEL_EXPECTED_PLAN", "").strip()
         or os.environ.get("VERCEL_PLAN", "").strip()
         or "pro"
     ).lower()
-    budget = _budget("VERCEL_BUDGET_USD", 25.0)
+    budget = _budget("VERCEL_BUDGET_USD", 20.0)
     plan_usd = _budget("VERCEL_PLAN_USD", VERCEL_PLAN_USD)
     problems = []
     if plan != expected:
@@ -465,7 +473,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         shown = f"{total:.2f}"
         if Decimal(shown) <= limit or Decimal(over_limit) != Decimal(f"{limit:.2f}"):
             shown = f"{total:f}"
-        problems.append(f"billed ${shown} in the last 30 days, over ${over_limit}")
+        problems.append(f"billed ${shown} in this billing period, over ${over_limit}")
     forecast = vercel_forecast(lines, now)
     if forecast:
         over = max(
@@ -483,7 +491,7 @@ def check_vercel(getter: SecretGetter, fetch: Fetcher, now: datetime) -> dict[st
         "plan": plan,
         "charged": charged,
         "billed_usd": billed,
-        "billed_30d_usd": billed,
+        "billed_30d_usd": float(round(last_30_days, 2)),
         "forecast": forecast,
         "projected_usd": forecast["projected_bill_usd"]
         if forecast

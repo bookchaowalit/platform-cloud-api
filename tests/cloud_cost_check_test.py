@@ -129,7 +129,7 @@ def make_fetch(
                 ]
             if vercel_charged:
                 return [
-                    {"BilledCost": 20.0, "ServiceName": "Pro"},
+                    {"BilledCost": 19.0, "ServiceName": "Pro"},
                     {"BilledCost": 1.0, "ServiceName": "Bandwidth"},
                 ]
             raise ccc.HttpError(404, "costs_not_found")
@@ -368,7 +368,7 @@ class CloudCostCheckTest(unittest.TestCase):
             )
         joined = " ".join(result["failed"])
         self.assertIn("vercel:plan is pro, not hobby", joined)
-        self.assertIn("vercel:billed $21.00", joined)
+        self.assertIn("vercel:billed $20.00", joined)
 
     def test_a_budget_that_is_no_real_number_falls_back_to_the_default(self):
         for bad in ("nan", "inf", "-inf", "x"):
@@ -403,7 +403,7 @@ class CloudCostCheckTest(unittest.TestCase):
                 secrets, make_fetch(vercel_charged=[{"BilledCost": 0.004}]), NOW, r2_ok
             )
         self.assertIn(
-            "vercel:billed $0.004 in the last 30 days, over $0.00",
+            "vercel:billed $0.004 in this billing period, over $0.00",
             result["failed"],
         )
 
@@ -413,7 +413,7 @@ class CloudCostCheckTest(unittest.TestCase):
                 secrets, make_fetch(vercel_charged=[{"BilledCost": 1e-05}]), NOW, r2_ok
             )
         self.assertIn(
-            "vercel:billed $0.00001 in the last 30 days, over $0.00",
+            "vercel:billed $0.00001 in this billing period, over $0.00",
             result["failed"],
         )
 
@@ -423,7 +423,7 @@ class CloudCostCheckTest(unittest.TestCase):
                 secrets, make_fetch(vercel_charged=[{"BilledCost": 0.007}]), NOW, r2_ok
             )
         self.assertIn(
-            "vercel:billed $0.007 in the last 30 days, over $0.006",
+            "vercel:billed $0.007 in this billing period, over $0.006",
             result["failed"],
         )
 
@@ -447,14 +447,14 @@ class CloudCostCheckTest(unittest.TestCase):
         result = self.run_with(vercel_charged=True)
         self.assertFalse([f for f in result["failed"] if f.startswith("vercel:")])
         vercel = next(p for p in result["providers"] if p["provider"] == "vercel")
-        self.assertEqual(vercel["billed_usd"], 21.0)
-        self.assertEqual(vercel["billed_30d_usd"], 21.0)
-        self.assertEqual(vercel["budget_usd"], 25.0)
+        self.assertEqual(vercel["billed_usd"], 20.0)
+        self.assertEqual(vercel["billed_30d_usd"], 20.0)
+        self.assertEqual(vercel["budget_usd"], 20.0)
 
     def test_vercel_over_budget_alerts(self):
         result = self.run_with(vercel_charged="big")
         self.assertIn(
-            "vercel:billed $50.00 in the last 30 days, over $25.00", result["failed"]
+            "vercel:billed $50.00 in this billing period, over $20.00", result["failed"]
         )
 
     @staticmethod
@@ -493,7 +493,7 @@ class CloudCostCheckTest(unittest.TestCase):
         )  # 20 seat + 69 over the credit
         self.assertEqual(len(result["problems"]), 1)
         self.assertIn(
-            "on the way to a bill of $89.00, over $25.00", result["problems"][0]
+            "on the way to a bill of $89.00, over $20.00", result["problems"][0]
         )
 
     def test_vercel_idle_days_after_a_busy_start_bring_the_forecast_down(self):
@@ -542,6 +542,33 @@ class CloudCostCheckTest(unittest.TestCase):
         now = datetime(2027, 1, 13, 1, tzinfo=UTC)
         self.assertEqual(ccc.check_vercel(secrets, fetch, now)["billed_usd"], 1.0)
         self.assertIn("from=2026-12-11T", seen[-1])
+
+    def test_vercel_a_closed_bill_is_not_counted_again_in_the_next_period(self):
+        def line(cost: float, start: str, end: str) -> dict:
+            return {
+                "BilledCost": cost,
+                "ChargePeriodStart": start,
+                "BillingPeriodStart": start,
+                "BillingPeriodEnd": end,
+            }
+
+        old = line(34.71, "2026-12-30T08:00:00.000Z", "2027-01-13T08:00:00.000Z")
+        new = line(20.0, "2027-01-13T08:00:00.000Z", "2027-02-13T08:00:00.000Z")
+
+        def check(now: datetime) -> dict:
+            def fetch(url: str, **_: object):
+                return [old, new] if "charges" in url else {"billing": {"plan": "pro"}}
+
+            return ccc.check_vercel(secrets, fetch, now)
+
+        after = check(datetime(2027, 1, 14, 2, tzinfo=UTC))
+        self.assertEqual((after["billed_usd"], after["problems"]), (20.0, []))
+        self.assertEqual(after["billed_30d_usd"], 54.71)
+        old["BillingPeriodEnd"] = "2027-02-13T08:00:00.000Z"
+        self.assertIn(
+            "billed $54.71 in this billing period, over $20.00",
+            check(datetime(2027, 1, 14, 2, tzinfo=UTC))["problems"],
+        )
 
     def test_vercel_forecast_is_part_of_the_monthly_total(self):
         without = self.run_with(vercel_charged="empty")["projected_month_usd"]
